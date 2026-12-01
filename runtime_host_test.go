@@ -1,0 +1,310 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// javaTool is bin/<name> under JAVA_HOME, or <name> on PATH, or "".
+func javaTool(name string) string {
+	if home := os.Getenv("JAVA_HOME"); home != "" {
+		if p := filepath.Join(home, "bin", name); fileExists(p) {
+			return p
+		}
+	}
+	p, _ := exec.LookPath(name)
+	return p
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// buildHostPoll compiles the runtime's Http and Poller, which use no android.*,
+// with hosttest/HostPoll.java for the host JDK, and returns the class directory.
+func buildHostPoll(t *testing.T) (java, classes string) {
+	t.Helper()
+	javac, java := javaTool("javac"), javaTool("java")
+	if javac == "" || java == "" {
+		t.Skip("no javac and java: set JAVA_HOME to a JDK to test the Android runtime's poll loop")
+	}
+	src := filepath.Join("android", "runtime", "src", "dev", "bmcreations", "liveswap")
+	classes = t.TempDir()
+	cmd := exec.Command(javac, "-d", classes,
+		filepath.Join(src, "Http.java"), filepath.Join(src, "Poller.java"),
+		filepath.Join("android", "runtime", "hosttest", "dev", "bmcreations", "liveswap", "HostPoll.java"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("javac: %v\n%s", err, out)
+	}
+	return java, classes
+}
+
+// startHostPoll runs HostPoll against base until it has sent requests GETs to
+// /next. wait returns its output once it exits.
+func startHostPoll(t *testing.T, java, classes, base string, requests int) (wait func() string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, java, "-cp", classes, "dev.bmcreations.liveswap.HostPoll", base, fmt.Sprint(requests), "10")
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	return func() string {
+		defer cancel()
+		err := cmd.Wait()
+		t.Logf("HostPoll:\n%s", out.String())
+		if err != nil {
+			t.Fatalf("HostPoll: %v", err)
+		}
+		return out.String()
+	}
+}
+
+func applied(out string) []string {
+	var seqs []string
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "APPLY" {
+			seqs = append(seqs, f[1])
+		}
+	}
+	return seqs
+}
+
+// The runtime starts at the server's /seq, so a notice published before it
+// started is not applied, and takes the next one, with a report /apply sees.
+func TestRuntimePollsTheRealServer(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	g := newRig(t, "true")
+	old := g.s.nextSeq()
+	g.s.publish(map[string]any{"seq": float64(old), "classes": []any{map[string]any{"name": "Old", "file": "old.dex"}}})
+
+	wait := startHostPoll(t, java, classes, g.ts.URL, 1)
+	for i := 0; i < 1000 && !g.s.polling(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !g.s.polling() {
+		t.Fatal("the runtime never polled /next")
+	}
+	seq := g.s.nextSeq()
+	reports, done := g.s.expectReport(seq)
+	defer done()
+	// Over 2 KiB, so the reply is more than one read of the socket.
+	var classesList []any
+	for i := 0; i < 60; i++ {
+		classesList = append(classesList, map[string]any{"name": fmt.Sprintf("com.example.Screen%dKt", i), "file": fmt.Sprintf("%d-%d.dex", seq, i)})
+	}
+	g.s.publish(map[string]any{"seq": float64(seq), "classes": classesList})
+	select {
+	case rep := <-reports:
+		if rep["ok"] != true {
+			t.Errorf("report %v", rep)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no patch report reached the server")
+	}
+	out := wait()
+	if got, want := applied(out), []string{fmt.Sprint(seq)}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("applied %v, want %v (the notice published before start, %d, must not apply)", got, want, old)
+	}
+	if !strings.Contains(out, fmt.Sprintf("I start: GET /seq = %d;", old)) {
+		t.Errorf("the runtime did not start at /seq = %d", old)
+	}
+	if !strings.Contains(out, "REPORT 204") {
+		t.Error("the report POST did not get the server's 204")
+	}
+}
+
+// step is one request the scripted server expects, and what it answers.
+type step struct {
+	req   string // "GET /next?after=10"
+	code  int
+	body  string
+	raw   string // when set, written as the whole reply on the bare connection
+	check func(body string) error
+}
+
+// The poll loop retries a failed /seq, re-reads /seq after a 204, skips a
+// reply it cannot use, and polls from 0 when the counter went back, which is
+// a restarted server.
+func TestRuntimePollerRecovers(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	report := func(seq string) func(string) error {
+		return func(b string) error {
+			if !strings.Contains(b, `"seq":`+seq+",") || !strings.Contains(b, `"event":"patch"`) {
+				return fmt.Errorf("report %s is not for seq %s", b, seq)
+			}
+			return nil
+		}
+	}
+	steps := []step{
+		{req: "GET /seq", code: 500, body: "down"},
+		// A seq too big for a long: Long.parseLong throws, which is no IOException.
+		{req: "GET /seq", code: 200, body: `{"seq":99999999999999999999}`},
+		{req: "GET /seq", code: 200, body: `{"seq":10}`},
+		{req: "GET /next?after=10", code: 204},
+		{req: "GET /seq", code: 200, body: `{"seq":10}`},
+		{req: "GET /next?after=10", code: 200, body: `not json`},
+		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":99999999999999999999}`},
+		// A chunked reply, which an HTTP/1.0 request must not get.
+		{req: "GET /next?after=10", raw: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"seq\":11}\r\n0\r\n\r\n"},
+		// Not newer than the runtime's seq.
+		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":10}`},
+		// A nested "seq" before the top-level one, and a body that ends at EOF with no Content-Length.
+		{req: "GET /next?after=10", raw: "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + `{"classes":[{"file":"a.dex","name":"A","seq":999}],"seq":11}`},
+		{req: "POST /report", code: 204, check: report("11")},
+		{req: "GET /next?after=11", code: 204},
+		{req: "GET /seq", code: 200, body: `{"seq":3}`},
+		{req: "GET /next?after=0", code: 200, body: `{"classes":[],"seq":3}`},
+		{req: "POST /report", code: 204, check: report("3")},
+	}
+	var mu sync.Mutex
+	var got []string
+	var problems []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := new(bytes.Buffer)
+		body.ReadFrom(r.Body)
+		req := r.Method + " " + r.URL.RequestURI()
+		mu.Lock()
+		i := len(got)
+		got = append(got, req)
+		if r.Proto != "HTTP/1.0" {
+			problems = append(problems, fmt.Sprintf("request %d (%s) is %s", i, req, r.Proto))
+		}
+		mu.Unlock()
+		if i >= len(steps) || steps[i].req != req {
+			w.WriteHeader(599)
+			return
+		}
+		s := steps[i]
+		if s.check != nil {
+			if err := s.check(body.String()); err != nil {
+				mu.Lock()
+				problems = append(problems, err.Error())
+				mu.Unlock()
+			}
+		}
+		if s.raw != "" {
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			buf.WriteString(s.raw)
+			buf.Flush()
+			conn.Close()
+			return
+		}
+		w.WriteHeader(s.code)
+		w.Write([]byte(s.body))
+	}))
+	defer ts.Close()
+
+	nexts := 0
+	for _, s := range steps {
+		if strings.HasPrefix(s.req, "GET /next") {
+			nexts++
+		}
+	}
+	out := startHostPoll(t, java, classes, ts.URL, nexts)()
+	var want []string
+	for _, s := range steps {
+		want = append(want, s.req)
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if a := applied(out); strings.Join(a, ",") != "11,3" {
+		t.Errorf("applied %v, want [11 3]", a)
+	}
+	for _, w := range []string{
+		"W GET /seq: java.io.IOException: GET /seq answered 500",
+		`W GET /seq: java.lang.NumberFormatException: For input string: "99999999999999999999"`,
+		"W poll: java.io.IOException: no top-level seq in not json",
+		`W poll: java.lang.NumberFormatException: For input string: "99999999999999999999"`,
+		"W poll: java.io.IOException: unexpected Transfer-Encoding chunked",
+		"W poll: java.io.IOException: GET /next?after=10 answered seq 10",
+		"I server counter 3 is below 11: it restarted, polling from 0",
+		"DONE seq=3",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("output lacks %q", w)
+		}
+	}
+}
+
+// A port out of range, which attach.sh's server check lets through, makes
+// InetSocketAddress throw IllegalArgumentException. On a device the poll
+// thread dying of it would reach the app's uncaught handler, so the loop has
+// to log it and retry like any failed /seq.
+func TestRuntimePollerSurvivesABadPort(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, java, "-cp", classes, "dev.bmcreations.liveswap.HostPoll", "http://127.0.0.1:99999", "1", "10")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	retries := 0
+	sc := bufio.NewScanner(stdout)
+	for retries < 3 && sc.Scan() {
+		l := sc.Text()
+		lines = append(lines, l)
+		if strings.HasPrefix(l, "W GET /seq: ") && strings.Contains(l, "port out of range") {
+			retries++
+		}
+	}
+	cmd.Process.Kill()
+	err = cmd.Wait()
+	if retries < 3 {
+		t.Fatalf("HostPoll ended (%v) after %d retries of a bad port, want it still retrying; output:\n%s", err, retries, strings.Join(lines, "\n"))
+	}
+}
+
+// build.sh compiles the runtime against android.jar and dexes it, when an SDK
+// with a platform and build-tools is installed.
+func TestRuntimeBuilds(t *testing.T) {
+	out := t.TempDir()
+	b, err := exec.Command(filepath.Join("android", "runtime", "build.sh"), out).CombinedOutput()
+	if err != nil {
+		if bytes.Contains(b, []byte("build.sh: no SDK")) || bytes.Contains(b, []byte("build.sh: no javac")) {
+			t.Skipf("%s", b)
+		}
+		t.Fatalf("build.sh: %v\n%s", err, b)
+	}
+	dex, err := os.ReadFile(filepath.Join(out, "liveswap_runtime.dex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(dex, []byte("dex\n")) {
+		t.Fatalf("not a dex file: % x", dex[:min(8, len(dex))])
+	}
+	// The agent loads this class and registers this native on it.
+	for _, s := range []string{"Ldev/bmcreations/liveswap/Liveswap;", "redefine", "start"} {
+		if !bytes.Contains(dex, []byte(s)) {
+			t.Errorf("the dex has no %q", s)
+		}
+	}
+}

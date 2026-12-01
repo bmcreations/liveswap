@@ -1,0 +1,794 @@
+// The liveswap loader for iOS. Adapted from an app's in-app hot-swap client so that it refers to
+// nothing in the app. build.sh compiles it into liveswap_loader.dylib, which is injected with
+// DYLD_INSERT_LIBRARIES; the app carries none of this.
+
+import UIKit
+import SwiftUI
+import Observation
+
+/// Live patching for a simulator Debug build. Long-polls liveswap for patch dylibs,
+/// downloads each into Caches and `dlopen`s it. A patch carries `@_dynamicReplacement` bodies for
+/// functions in the app, which works because the app was built with `-enable-implicit-dynamic`.
+///
+/// The server is `LIVESWAP_SERVER` in the launch environment, then `LiveswapServer` in
+/// UserDefaults, then `defaultServer`. The loader exists only when injected, so an app that is not
+/// launched with it never fetches code.
+///
+/// The host here is an IP address, which ATS does not apply to.
+@MainActor
+enum Liveswap {
+
+    static let defaultServer = "http://127.0.0.1:18492"
+
+    private static var started = false
+
+    /// `LIVESWAP_SERVER` in the launch environment, then `LiveswapServer` in UserDefaults.
+    static var server: String {
+        ProcessInfo.processInfo.environment["LIVESWAP_SERVER"]
+            ?? UserDefaults.standard.string(forKey: "LiveswapServer") ?? defaultServer
+    }
+
+    static func start() {
+        guard !started else { return }
+        started = true
+        let base = server
+        NSLog("liveswap loader started: polling %@", base)
+        Task.detached(priority: .utility) { await Poller(base: base).run() }
+    }
+
+    /// Called after a patch loads, on the main actor. A replaced `body` only takes effect when SwiftUI
+    /// next evaluates it, and SwiftUI skips a view whose stored properties compare equal to last time.
+    /// So each hosting view's AttributeGraph is told that every value in it is out of date, which makes
+    /// every `body` run again without touching identity: `@State`, navigation, focus and scroll survive,
+    /// and no view has to declare anything. Returns `graph` when that ran on every hosting view, or
+    /// `fallback` when a graph or the symbol was not found and only the root views were handed back,
+    /// which reaches views holding a closure and no others. A miss logs the controller's class.
+    ///
+    /// `types` is the types whose code this patch changed (`Poller.changed`). UIKit objects of those
+    /// classes are then brought up to date by `UIKitRefresh`, which says what it did in `uikit`,
+    /// with `unchanged`, the notice's other types, listed as left alone. A notice without types, from
+    /// an older builder, leaves UIKit as before: root views lay out again. `ms` is the time spent here.
+    ///
+    /// With `tokens` (`LiveswapRedraw`), only those types' views are redrawn: their tokens change, and
+    /// SwiftUI runs the bodies that read them again and no others; `redraw` is then `token`. `reads`
+    /// counts the reads of `types`' tokens by the time the layout and the commit here finished.
+    fileprivate static func refresh(types: [String]?, unchanged: [String], tokens: [String]?) -> (redraw: String, uikit: [String: [String]]?, scrolls: (restored: Int, waiting: Int), ms: Double, reads: (layout: Int, flush: Int)) {
+        let t0 = Date()
+        var redraw = tokens != nil ? "token" : LiveswapGraph.available ? "graph" : "fallback"
+        var windows: [UIWindow] = []
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            windows += scene.windows
+        }
+        let held = LiveswapScroll.hold(windows)
+        LiveswapTokens.reads = [:]
+        var uikit: [String: [String]]?
+        if let tokens {
+            // Every type here is a SwiftUI view (`fullBecause`), so UIKit has nothing to bring up to date.
+            for t in tokens { LiveswapTokens.token(t).change() }
+        } else {
+            for window in windows { refresh(window.rootViewController, &redraw) }
+            if let types {
+                var pass = UIKitRefresh(types: types, unchanged: unchanged)
+                if !types.isEmpty { pass.run(windows) }
+                uikit = pass.report
+            }
+        }
+        // The new bodies run in this layout, which is where SwiftUI may move a scroll view; the held
+        // offsets go back before the commit, so the moved frame is never shown. A held scroll view off
+        // screen is laid out, and moved, when it comes back; `restore` leaves it waiting for that.
+        for window in windows { window.layoutIfNeeded() }
+        let afterLayout = LiveswapTokens.count(types ?? [])
+        let scrolls = LiveswapScroll.restore(held)
+        CATransaction.flush()
+        let afterFlush = LiveswapTokens.count(types ?? [])
+        return (redraw, uikit, scrolls, (Date().timeIntervalSince(t0) * 10_000).rounded() / 10,
+                (afterLayout, afterFlush - afterLayout))
+    }
+
+    private static func refresh(_ vc: UIViewController?, _ redraw: inout String) {
+        guard let vc else { return }
+        // viewIfLoaded, not view: reading view loads one never shown, such as an unvisited tab's,
+        // and a view loaded after the patch builds with the new code anyway.
+        let view = vc.viewIfLoaded
+        view?.setNeedsLayout()
+        for child in vc.children { refresh(child, &redraw) }
+        refresh(vc.presentedViewController, &redraw)
+        if let host = vc as? any LiveswapRefreshable {
+            if let view, !LiveswapGraph.invalidate(view) {
+                redraw = "fallback"
+                NSLog("liveswap: no graph found for %@ (view %@)", String(reflecting: type(of: vc)), String(reflecting: type(of: view)))
+            }
+            host.liveswapRefresh()
+        }
+    }
+
+    private final class Poller: @unchecked Sendable {
+        let base: String
+        let dir: URL
+        /// Each type's digest in the last patch this process loaded (see `changed`). Empty at launch:
+        /// the process runs the installed build.
+        var loaded: [String: String] = [:]
+        /// The types whose views read their redraw token (`LiveswapRedraw.live`).
+        var live: Set<String> = []
+
+        init(base: String) {
+            self.base = base
+            dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("liveswap", isDirectory: true)
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        func run() async {
+            NSLog("liveswap: polling %@", base)
+            // weakCheck tells the extension this loader looks up a notice's weak names before
+            // dlopen, so the builder can leave them unresolved.
+            // tokens: this loader has liveswap_token_read, so a patch's view bodies can read a redraw token.
+            await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true])
+            // Start from the server's counter, as the Android client does:
+            // /next?after=0 answers the last notice at once, which would put a
+            // patch published before this launch over a freshly built app.
+            var seq = await startSeq()
+            while true {
+                guard let url = URL(string: base + "/next?after=\(seq)") else { return }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 40
+                let data: Data, resp: URLResponse
+                do { (data, resp) = try await URLSession.shared.data(for: req) } catch {
+                    if (error as? URLError)?.code != .timedOut { NSLog("liveswap: poll failed: %@", "\(error)") }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 204 { continue }
+                guard status == 200,
+                      let notice = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let next = notice["seq"] as? Int else {
+                    NSLog("liveswap: unexpected /next reply %d", status)
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                seq = next
+                guard let name = notice["name"] as? String else {
+                    // Something other than liveswap's server can answer 200 with the
+                    // same seq every time, so this waits as the paths above do.
+                    NSLog("liveswap: notice %d has no name; skipping it", next)
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                await apply(name, seq: seq, weak: notice["weak"], types: notice["types"] as? [String],
+                            digests: notice["digests"] as? [String: String], tokens: notice["tokens"] as? [String],
+                            untyped: notice["untyped"] as? Bool ?? false)
+            }
+        }
+
+        /// The names in weak (Mach-O symbols, so each starts with one `_` that `dlsym` leaves off)
+        /// that nothing loaded in the app defines. A patch linked without auto-link binds a weak
+        /// reference to whatever the app has loaded, and to NULL, with no error, when nothing
+        /// defines it. A list that isn't an array of such names is all missing.
+        static func missing(weak: Any?) -> [String] {
+            guard let weak else { return [] }
+            guard let names = weak as? [String] else { return ["(weak is not a list of names)"] }
+            return names.filter { name in
+                guard name.hasPrefix("_") else { return true }
+                return dlsym(rtldDefault, String(name.dropFirst())) == nil
+            }
+        }
+
+        /// RTLD_DEFAULT from <dlfcn.h>, a cast macro Swift doesn't import: every loaded image.
+        static let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+
+        /// The types to refresh: those whose digest differs from the one in the last patch this
+        /// process loaded. The patch holds every edit since the baseline build, and its notice's
+        /// `types` names every type it extends, so refreshing all of them would build a screen
+        /// edited three applies ago again, losing its scroll position and typed text. A type that
+        /// went back to the baseline has no digest now and is refreshed back. A notice without
+        /// digests, from an older builder, refreshes all its types.
+        static func changed(types: [String]?, digests: [String: String]?,
+                            loaded: [String: String]) -> (refresh: [String]?, unchanged: [String]) {
+            guard let types else { return (nil, []) }
+            guard let digests else { return (types, []) }
+            let all = types + Set(digests.keys).union(loaded.keys).subtracting(types).sorted()
+            let refresh = all.filter { digests[$0] != loaded[$0] }
+            return (refresh, types.filter { !refresh.contains($0) })
+        }
+
+        // startSeq is the server's counter, retried until the server answers.
+        func startSeq() async -> Int {
+            while true {
+                if let url = URL(string: base + "/seq"),
+                   let (data, resp) = try? await URLSession.shared.data(from: url),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let seq = obj["seq"] as? Int {
+                    return seq
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+
+        private func apply(_ name: String, seq: Int, weak: Any?, types: [String]?, digests: [String: String]?,
+                           tokens: [String]?, untyped: Bool) async {
+            let started = Date()
+            let missing = Self.missing(weak: weak)
+            if !missing.isEmpty {
+                let more = missing.count > 1 ? " and \(missing.count - 1) more" : ""
+                NSLog("liveswap: %@ refused: weak symbol %@%@ not loaded", name, missing[0], more)
+                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "code": "missingWeak",
+                              "missing": Array(missing.prefix(5)), "error": "weak symbol \(missing[0])\(more) not loaded"])
+                return
+            }
+            guard let url = URL(string: base + "/patches/" + name),
+                  let (data, resp) = try? await URLSession.shared.data(from: url),
+                  (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "download failed"])
+                return
+            }
+            let downloadMs = Int(Date().timeIntervalSince(started) * 1000)
+            let dest = dir.appendingPathComponent(name)
+            do { try data.write(to: dest) } catch {
+                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "write: \(error)"])
+                return
+            }
+            let t0 = Date()
+            guard dlopen(dest.path, RTLD_NOW | RTLD_GLOBAL) != nil else {
+                let err = String(cString: dlerror())
+                NSLog("liveswap: %@ refused: %@", name, err)
+                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": err])
+                return
+            }
+            let loadMs = Int(Date().timeIntervalSince(t0) * 1000)
+            let (refresh, unchanged) = Self.changed(types: types, digests: digests, loaded: loaded)
+            // Only now: a patch refused above changed nothing in the app.
+            loaded = digests ?? [:]
+            let full = LiveswapRedraw.fullBecause(refresh: refresh, tokens: tokens, untyped: untyped, live: live)
+            let refreshed = await MainActor.run {
+                Liveswap.refresh(types: refresh, unchanged: unchanged, tokens: full == nil ? refresh : nil)
+            }
+            let (redraw, uikit, scrolls, refreshMs) = (refreshed.redraw, refreshed.uikit, refreshed.scrolls, refreshed.ms)
+            live = LiveswapRedraw.live(full: full != nil, graph: redraw == "graph", tokens: tokens, live: live)
+            let shownMs = Int(Date().timeIntervalSince(started) * 1000)
+            NSLog("liveswap: %@ applied, %d bytes, download %dms, dlopen %dms, UIKit %@", name, data.count, downloadMs,
+                  loadMs, uikit.map { "\($0)" } ?? "not refreshed")
+            var fields: [String: Any] = ["event": "patch", "seq": seq, "name": name, "ok": true, "bytes": data.count,
+                                         "downloadMs": downloadMs, "loadMs": loadMs, "shownMs": shownMs,
+                                         "refreshMs": refreshMs, "redraw": redraw, "scrollsRestored": scrolls.restored,
+                                         "scrollsWaiting": scrolls.waiting]
+            if let uikit { fields["uikit"] = uikit }
+            if let full { fields["fullBecause"] = full }
+            fields["tokenReads"] = ["layout": refreshed.reads.layout, "flush": refreshed.reads.flush]
+            await report(fields)
+            // Reads that came after the refresh returned: a body SwiftUI ran later than the commit above.
+            if tokens != nil {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let late = await MainActor.run { LiveswapTokens.count(refresh ?? []) } - refreshed.reads.layout - refreshed.reads.flush
+                await report(["event": "tokenReads", "seq": seq, "late": late])
+            }
+        }
+
+        private func report(_ fields: [String: Any]) async {
+            guard let url = URL(string: base + "/report") else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = try? JSONSerialization.data(withJSONObject: fields)
+            _ = try? await URLSession.shared.data(for: req)
+        }
+    }
+}
+
+/// SwiftUI's private AttributeGraph, reached from a `_UIHostingView`. Nothing here is API: the path
+/// `_base.viewGraph.viewGraph` comes from `Mirror` on iOS 27.0, and `ViewGraph` keeps its graph in a
+/// field `Mirror` does not show, so it is found by scanning the object's first words for a CF object
+/// whose type is `AGGraph`. Every step that misses returns false, and `refresh` falls back.
+enum LiveswapGraph {
+    private typealias TypeIDFn = @convention(c) () -> UInt
+    private typealias GraphFn = @convention(c) (UnsafeRawPointer) -> Void
+
+    private static let symbols: (typeID: UInt, invalidateAll: GraphFn)? = {
+        let rtld = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        guard let t = dlsym(rtld, "AGGraphGetTypeID"), let i = dlsym(rtld, "AGGraphInvalidateAllValues") else {
+            NSLog("liveswap: AttributeGraph symbols not found; patched views redraw only through their root")
+            return nil
+        }
+        return (unsafeBitCast(t, to: TypeIDFn.self)(), unsafeBitCast(i, to: GraphFn.self))
+    }()
+
+    static var available: Bool { symbols != nil }
+
+    @MainActor static func invalidate(_ view: UIView) -> Bool {
+        guard let symbols,
+              let graph = LiveswapMirror.field(["_base", "viewGraph", "viewGraph"], of: view),
+              type(of: graph) is AnyClass else { return false }
+        let found = graphs(in: graph as AnyObject, typeID: symbols.typeID)
+        for g in found { symbols.invalidateAll(g) }
+        return !found.isEmpty
+    }
+
+    private static func graphs(in object: AnyObject, typeID: UInt) -> [UnsafeRawPointer] {
+        let base = Unmanaged.passUnretained(object).toOpaque()
+        var out: [UnsafeRawPointer] = []
+        for offset in stride(from: 16, to: 160, by: 8) {
+            let word = base.load(fromByteOffset: offset, as: UInt.self)
+            guard word > 0x1_0000_0000, word & 7 == 0,
+                  let p = UnsafeRawPointer(bitPattern: word), malloc_size(p) > 0 else { continue }
+            // A Swift-native object has no CF type; asking it for one is an unrecognised selector.
+            guard Unmanaged<AnyObject>.fromOpaque(p).takeUnretainedValue() is NSObject else { continue }
+            if CFGetTypeID(Unmanaged<CFTypeRef>.fromOpaque(p).takeUnretainedValue()) == typeID { out.append(p) }
+        }
+        return out
+    }
+}
+
+/// Brings UIKit objects of a patch's types up to date. UIKit evaluates nothing again: a screen is
+/// what `loadView` and `viewDidLoad` built, with the code of that moment. So each view controller
+/// whose class or a superclass is a patched type is handled by where its view is:
+///
+/// - On screen: the view is built again in place, through the controller's own `loadView` and
+///   `viewDidLoad`. The new view takes the old one's place among its siblings, its frame and the
+///   app's constraints that pinned it, and the controller disappears and appears around the swap.
+/// - Loaded, inside a container that is off screen (a hidden tab): the same swap, with no
+///   appearance calls.
+/// - Loaded and out of the view tree (lower in a navigation stack): the view is dropped, and UIKit
+///   loads it with the new code when it shows it again.
+/// - In a push, pop or presentation: handled once the transition ends.
+/// - Not loaded: left alone, as it loads with the new code.
+/// - Answering `@objc func injected()`: that is called instead.
+///
+/// The controller object stays, so its properties, its place in the stack and the app's data are
+/// kept; what its `viewDidLoad` makes is made again. Navigation, tab, split and page controllers
+/// own their children's views and are never rebuilt, nor are hosting controllers, which SwiftUI
+/// redraws by itself: a patched one is listed in `skipped`. A controller inside a rebuilt one is
+/// left out: its parent's `viewDidLoad` adds it again. Views of patched classes get `injected()`
+/// if they answer it, then lay out and draw again, and table and collection views whose data
+/// source or delegate is patched reload.
+///
+/// A class is patched when its runtime name, without private contexts and generic arguments,
+/// equals a name in the list: `Sample.(unknown context at $1f0).Secret` is `Sample.Secret`,
+/// `Sample.Box<Swift.Int>` is `Sample.Box`. The builder qualifies names with the app
+/// module, so an extension of a system class (`Sample.UIView`) matches nothing.
+///
+/// rebuild, pins, releaseChildren and the order of the passes are translated from Swapify's
+/// Agent/UIKitRefresh.m (github.com/tornikegomareli/swapify, 5022a07e), under its licence:
+///
+///     MIT License
+///
+///     Copyright (c) 2026 Tornike Gomareli
+///
+///     Permission is hereby granted, free of charge, to any person obtaining a copy
+///     of this software and associated documentation files (the "Software"), to deal
+///     in the Software without restriction, including without limitation the rights
+///     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+///     copies of the Software, and to permit persons to whom the Software is
+///     furnished to do so, subject to the following conditions:
+///
+///     The above copyright notice and this permission notice shall be included in all
+///     copies or substantial portions of the Software.
+///
+///     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+///     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+///     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+///     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+///     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+///     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+///     SOFTWARE.
+@MainActor
+struct UIKitRefresh {
+    private let given: [String]
+    private let unchanged: [String]
+    private let types: Set<String>
+    /// Each listed module as a mangled name spells it: `6Sample`.
+    private let modules: [String]
+    private var memo: [ObjectIdentifier: Bool] = [:]
+    /// Report list → class names, one per object handled.
+    private var done: [String: [String]] = [:]
+
+    init(types: [String], unchanged: [String] = []) {
+        given = types
+        self.unchanged = unchanged
+        self.types = Set(types.map(Self.plain))
+        modules = Set(self.types.compactMap { $0.split(separator: ".").first }).map { "\($0.utf8.count)\($0)" }
+    }
+
+    /// Whether `cls` can be one of the app's classes: its runtime name holds a listed module, or
+    /// its code is in the app bundle (a class the app renames with `@objc(Name)`). Naming a class
+    /// with `String(reflecting:)` took 113 ms for the 62 classes on a probe screen, nearly all of
+    /// them UIKit's and SwiftUI's, so a class that fails this is never named.
+    private func mayBeApp(_ cls: AnyClass) -> Bool {
+        let objc = String(cString: class_getName(cls))
+        if modules.contains(where: { objc.contains($0) }) { return true }
+        guard let image = class_getImageName(cls) else { return false }
+        return String(cString: image).hasPrefix(Bundle.main.bundlePath)
+    }
+
+    /// The report: `types`, the types refreshed; `unchanged`, the notice's types whose code this
+    /// patch didn't change, when there are any; then each non-empty list (rebuilt, rebuiltOffscreen,
+    /// unloaded, deferred, injected, skipped, redrawn, reloaded) with a name repeated N times written
+    /// once as `Name ×N`.
+    var report: [String: [String]] {
+        var out = ["types": given]
+        if !unchanged.isEmpty { out["unchanged"] = unchanged }
+        for (list, names) in done {
+            var order: [String] = [], count: [String: Int] = [:]
+            for n in names {
+                if count[n] == nil { order.append(n) }
+                count[n, default: 0] += 1
+            }
+            out[list] = order.map { count[$0]! > 1 ? "\($0) ×\(count[$0]!)" : $0 }
+        }
+        return out
+    }
+
+    /// A runtime or source type name without private contexts and generic arguments.
+    static func plain(_ name: String) -> String {
+        var depth = 0, out = "", prev: Character = " "
+        for ch in name {
+            if ch == "<" { depth += 1 } else if ch == ">" && prev != "-" { depth = max(0, depth - 1) } else if depth == 0 { out.append(ch) }
+            prev = ch
+        }
+        return out.split(separator: ".").filter { !$0.hasPrefix("(") }.joined(separator: ".")
+    }
+
+    mutating func patched(_ cls: AnyClass) -> Bool {
+        let id = ObjectIdentifier(cls)
+        if let hit = memo[id] { return hit }
+        var hit = mayBeApp(cls) && types.contains(Self.plain(String(reflecting: cls)))
+        if !hit, let sup = class_getSuperclass(cls) { hit = patched(sup) }
+        memo[id] = hit
+        return hit
+    }
+
+    static func name(_ object: AnyObject) -> String { plain(String(reflecting: type(of: object))) }
+
+    private mutating func note(_ list: String, _ name: String) { done[list, default: []].append(name) }
+
+    mutating func run(_ windows: [UIWindow]) {
+        var controllers: [UIViewController] = []
+        for window in windows { Self.collect(window.rootViewController, &controllers) }
+        var targets: [UIViewController] = []
+        for vc in controllers where patched(type(of: vc)) {
+            if Self.isContainer(vc) || vc is any LiveswapRefreshable {
+                note("skipped", Self.name(vc))
+            } else {
+                targets.append(vc)
+            }
+        }
+        // Decided before any rebuild: rebuilding a parent detaches its children, so a check made
+        // after it would find no parent and rebuild the detached child too. A parent that answers
+        // injected() isn't rebuilt, so its children are refreshed on their own.
+        let rebuilt = targets.filter { !Self.answersInjected($0) }
+        let top = targets.filter { vc in
+            var parent = vc.parent
+            while let p = parent {
+                if rebuilt.contains(where: { $0 === p }) { return false }
+                parent = p.parent
+            }
+            return true
+        }
+        for vc in top {
+            let name = Self.name(vc)
+            if Self.callInjected(vc) {
+                note("injected", name)
+            } else if !vc.isViewLoaded {
+                continue
+            } else if let coordinator = vc.transitionCoordinator {
+                // Mid push, pop or presentation the view is between places.
+                note("deferred", name)
+                coordinator.animate(alongsideTransition: nil) { _ in
+                    MainActor.assumeIsolated {
+                        NSLog("liveswap: %@ %@ after its transition", name, Self.settle(vc))
+                    }
+                }
+            } else {
+                note(Self.settle(vc), name)
+            }
+        }
+        for window in windows { walk(window) }
+    }
+
+    /// Views of patched classes lay out and draw again; patched data sources reload.
+    private mutating func walk(_ view: UIView) {
+        if patched(type(of: view)) {
+            if Self.callInjected(view) { note("injected", Self.name(view)) }
+            view.setNeedsLayout()
+            view.setNeedsDisplay()
+            note("redrawn", Self.name(view))
+        }
+        let sources: [AnyObject?]
+        if let table = view as? UITableView {
+            sources = [table.dataSource, table.delegate]
+        } else if let collection = view as? UICollectionView {
+            sources = [collection.dataSource, collection.delegate]
+        } else {
+            sources = []
+        }
+        if let source = sources.compactMap({ $0 }).first(where: { patched(type(of: $0)) }) {
+            (view as? UITableView)?.reloadData()
+            (view as? UICollectionView)?.reloadData()
+            note("reloaded", "\(Self.name(view)) of \(Self.name(source))")
+        }
+        for sub in view.subviews { walk(sub) }
+    }
+
+    private static func collect(_ vc: UIViewController?, _ out: inout [UIViewController]) {
+        guard let vc, !out.contains(where: { $0 === vc }) else { return }
+        out.append(vc)
+        for child in vc.children { collect(child, &out) }
+        collect(vc.presentedViewController, &out)
+    }
+
+    private static func isContainer(_ vc: UIViewController) -> Bool {
+        vc is UINavigationController || vc is UITabBarController || vc is UISplitViewController
+            || vc is UIPageViewController
+    }
+
+    private static func answersInjected(_ object: NSObject) -> Bool {
+        object.responds(to: Selector(("injected")))
+    }
+
+    private static func callInjected(_ object: NSObject) -> Bool {
+        guard answersInjected(object) else { return false }
+        object.perform(Selector(("injected")))
+        return true
+    }
+
+    /// Brings one loaded controller's view up to date. Returns the report list it goes in.
+    private static func settle(_ vc: UIViewController) -> String {
+        guard let view = vc.viewIfLoaded else { return "notLoaded" }
+        if view.window != nil, rebuild(vc, appear: true) { return "rebuilt" }
+        if view.superview != nil, rebuild(vc, appear: false) { return "rebuiltOffscreen" }
+        releaseChildren(vc)
+        vc.view = nil
+        return "unloaded"
+    }
+
+    /// Builds `vc`'s view again in the old one's place. False when the old view has no superview.
+    private static func rebuild(_ vc: UIViewController, appear: Bool) -> Bool {
+        guard let old = vc.viewIfLoaded, let parent = old.superview else { return false }
+        let index = parent.subviews.firstIndex(of: old) ?? parent.subviews.count
+        // Constraints outside the view that pin it, and its own size constraints.
+        var pinned: [NSLayoutConstraint] = []
+        var ancestor: UIView? = parent
+        while let a = ancestor {
+            pinned += a.constraints.filter { pins($0, old) }
+            ancestor = a.superview
+        }
+        pinned += old.constraints.filter { $0.secondItem == nil && pins($0, old) }
+        if appear {
+            vc.beginAppearanceTransition(false, animated: false)
+            vc.endAppearanceTransition()
+        }
+        releaseChildren(vc)
+        let (frame, mask, autoresizing) = (old.frame, old.autoresizingMask, old.translatesAutoresizingMaskIntoConstraints)
+        let stack = parent as? UIStackView
+        let arranged = stack?.arrangedSubviews.firstIndex(of: old)
+        vc.view = nil
+        vc.loadViewIfNeeded()
+        let fresh: UIView = vc.view
+        fresh.translatesAutoresizingMaskIntoConstraints = autoresizing
+        fresh.autoresizingMask = mask
+        fresh.frame = frame
+        // A stack lays out only its arranged subviews, so the fresh view takes the old one's place
+        // in that list; inserted as a plain subview, it would sit unplaced under its neighbours.
+        if let stack, let arranged {
+            stack.insertArrangedSubview(fresh, at: arranged)
+            stack.removeArrangedSubview(old)
+        } else {
+            parent.insertSubview(fresh, at: min(index, parent.subviews.count))
+        }
+        old.removeFromSuperview()
+        // Activating a constraint between items with no common ancestor raises an exception Swift
+        // can't catch, so a copy whose other item is outside the fresh view's tree is left out.
+        var root = fresh
+        while let up = root.superview { root = up }
+        for c in pinned {
+            guard let first = c.firstItem === old ? fresh : c.firstItem else { continue }
+            let second = c.secondItem === old ? fresh : c.secondItem
+            guard inTree(first, root), second.map({ inTree($0, root) }) ?? true else { continue }
+            let copy = NSLayoutConstraint(item: first, attribute: c.firstAttribute, relatedBy: c.relation,
+                                          toItem: second, attribute: c.secondAttribute,
+                                          multiplier: c.multiplier, constant: c.constant)
+            copy.priority = c.priority
+            copy.identifier = c.identifier
+            copy.isActive = true
+        }
+        if appear { vc.beginAppearanceTransition(true, animated: false) }
+        fresh.layoutIfNeeded()
+        if appear { vc.endAppearanceTransition() }
+        return true
+    }
+
+    /// A constraint the app made that pins `view`. UIKit makes its own for autoresizing masks,
+    /// a container's layout (`UIView-Encapsulated-Layout-…`) and a stack's arranged subviews
+    /// (`UISV-…`); those come back by themselves, and a copy would fight the stack's new ones.
+    private static func pins(_ c: NSLayoutConstraint, _ view: UIView) -> Bool {
+        guard object_getClass(c) == NSLayoutConstraint.self else { return false }
+        if let id = c.identifier,
+           id.hasPrefix("UIView-Encapsulated-Layout") || id.hasPrefix("_UI") || id.hasPrefix("UISV-") {
+            return false
+        }
+        for item in [c.firstItem, c.secondItem] {
+            if let guide = item as? UILayoutGuide, guide.owningView === view { return false }
+        }
+        return c.firstItem === view || c.secondItem === view
+    }
+
+    private static func inTree(_ item: AnyObject, _ root: UIView) -> Bool {
+        let view = (item as? UIView) ?? (item as? UILayoutGuide)?.owningView
+        return view?.isDescendant(of: root) ?? false
+    }
+
+    /// Child controllers whose views leave with `vc`'s view. Its `viewDidLoad` adds them again.
+    private static func releaseChildren(_ vc: UIViewController) {
+        guard let view = vc.viewIfLoaded else { return }
+        for child in vc.children where child.viewIfLoaded?.isDescendant(of: view) == true {
+            child.willMove(toParent: nil)
+            child.removeFromParent()
+        }
+    }
+}
+
+/// Scroll views inside hosting controllers, held at their offsets across a refresh. The rule is
+/// `LiveswapScrollHold.offset`. A held scroll view that is off screen during the refresh, such as an
+/// unselected tab's, keeps its offset until it is shown again, and SwiftUI moves it then: it waits in
+/// `waiting` until a run-loop observer finds it back in a window, before that frame is committed. If
+/// it is still at its held offset then, it is nudged (`nudge`) so SwiftUI reads that offset again.
+@MainActor enum LiveswapScroll {
+    struct Held { weak var view: UIScrollView?; let offset: CGPoint; let content: CGSize }
+
+    private static var waiting: [ObjectIdentifier: Held] = [:]
+    private static var observer: CFRunLoopObserver?
+
+    /// Every idle scroll view in a hosting controller's view, with its offset, and the ones still
+    /// waiting from an earlier refresh, which keep the offset they had then. The view of a UIKit
+    /// controller inside it is not entered: `UIKitRefresh` may rebuild that controller, which then
+    /// places its own scroll views.
+    static func hold(_ windows: [UIWindow]) -> [Held] {
+        var held: [ObjectIdentifier: Held] = [:]
+        func collect(_ view: UIView, root: UIView) {
+            if view !== root, let owner = view.next as? UIViewController, !(owner is any LiveswapRefreshable) { return }
+            if let scroll = view as? UIScrollView, held[ObjectIdentifier(scroll)] == nil,
+               !(scroll.isTracking || scroll.isDragging || scroll.isDecelerating) {
+                held[ObjectIdentifier(scroll)] = Held(view: scroll, offset: scroll.contentOffset, content: scroll.contentSize)
+            }
+            for sub in view.subviews { collect(sub, root: root) }
+        }
+        func visit(_ vc: UIViewController?) {
+            guard let vc else { return }
+            if vc is any LiveswapRefreshable, let view = vc.viewIfLoaded { collect(view, root: view) }
+            for child in vc.children { visit(child) }
+            visit(vc.presentedViewController)
+        }
+        for window in windows { visit(window.rootViewController) }
+        let merged = LiveswapScrollHold.merge(pending: waiting.filter { $0.value.view != nil }, new: held)
+        waiting = [:]
+        return Array(merged.values)
+    }
+
+    /// Puts each held scroll view that is in a window back where it was, and leaves the others
+    /// waiting to be shown. Returns how many moved and how many wait.
+    static func restore(_ held: [Held]) -> (restored: Int, waiting: Int) {
+        var moved = 0
+        for h in held {
+            guard let scroll = h.view else { continue }
+            if scroll.window == nil {
+                waiting[ObjectIdentifier(scroll)] = h
+            } else if put(h, scroll, when: "in the refresh") {
+                moved += 1
+            }
+        }
+        watch()
+        return (moved, waiting.count)
+    }
+
+    private static func put(_ h: Held, _ scroll: UIScrollView, when: String) -> Bool {
+        let inset = scroll.adjustedContentInset
+        guard let target = LiveswapScrollHold.offset(
+            saved: h.offset, savedContent: h.content, current: scroll.contentOffset,
+            moving: scroll.isTracking || scroll.isDragging || scroll.isDecelerating,
+            contentSize: scroll.contentSize, viewSize: scroll.bounds.size,
+            insets: (inset.top, inset.left, inset.bottom, inset.right)) else { return false }
+        NSLog("liveswap: %@ moved to y %.1f %@; put back at %.1f",
+              String(reflecting: type(of: scroll)), scroll.contentOffset.y, when, target.y)
+        scroll.setContentOffset(target, animated: false)
+        return true
+    }
+
+    /// Moves a scroll view that was shown again at its held offset by `LiveswapScrollHold.nudge` and
+    /// straight back, so SwiftUI hears a scroll and reads the offset again. Without it, after several
+    /// applies while the view was hidden, its accessibility frames stayed about 345 pt off until the
+    /// user scrolled. When `put` moves the offset instead, that move is the scroll SwiftUI hears.
+    private static func nudge(_ scroll: UIScrollView) {
+        let inset = scroll.adjustedContentInset, at = scroll.contentOffset
+        guard let d = LiveswapScrollHold.nudge(
+            offset: at.y, moving: scroll.isTracking || scroll.isDragging || scroll.isDecelerating,
+            contentHeight: scroll.contentSize.height, viewHeight: scroll.bounds.height,
+            insetTop: inset.top, insetBottom: inset.bottom) else { return }
+        scroll.setContentOffset(CGPoint(x: at.x, y: at.y + d), animated: false)
+        scroll.setContentOffset(at, animated: false)
+        NSLog("liveswap: %@ shown again at y %.1f; nudged %+.0f pt and back",
+              String(reflecting: type(of: scroll)), at.y, d)
+    }
+
+    /// Runs `shown` before every commit while scroll views wait, and stops when none do. The order is
+    /// ahead of UIKit's own before-commit work (1,999,000) and Core Animation's commit (2,000,000).
+    private static func watch() {
+        waiting = waiting.filter { $0.value.view != nil }
+        if waiting.isEmpty, let o = observer {
+            CFRunLoopObserverInvalidate(o)
+            observer = nil
+        } else if !waiting.isEmpty, observer == nil {
+            let o = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 1_998_000) { _, _ in
+                MainActor.assumeIsolated { LiveswapScroll.shown() }
+            }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), o, .commonModes)
+            observer = o
+        }
+    }
+
+    /// Lays out the windows of waiting scroll views that are back on screen, which is where SwiftUI
+    /// moves them if the tab switch has not already, and puts them back before the commit.
+    private static func shown() {
+        let back = waiting.filter { $0.value.view?.window != nil }
+        if !back.isEmpty {
+            for window in Set(back.values.compactMap { $0.view?.window }) { window.layoutIfNeeded() }
+            for (id, h) in back {
+                waiting[id] = nil
+                if let scroll = h.view, !put(h, scroll, when: "when shown again") { nudge(scroll) }
+            }
+        }
+        watch()
+    }
+}
+
+@MainActor protocol LiveswapRefreshable { func liveswapRefresh() }
+
+/// A type's redraw token (`LiveswapRedraw`): a value the type's patched view bodies read, so that
+/// changing it has SwiftUI run those bodies again and no others.
+final class LiveswapToken: Observable {
+    private let registrar = ObservationRegistrar()
+    private var value = 0
+    func read() { registrar.access(self, keyPath: \.value) }
+    func change() { registrar.withMutation(of: self, keyPath: \.value) { value &+= 1 } }
+}
+
+@MainActor enum LiveswapTokens {
+    private static var tokens: [String: LiveswapToken] = [:]
+    /// Reads of each type's token since the last refresh started.
+    static var reads: [String: Int] = [:]
+
+    static func token(_ type: String) -> LiveswapToken {
+        if let t = tokens[type] { return t }
+        let t = LiveswapToken()
+        tokens[type] = t
+        return t
+    }
+
+    static func count(_ types: [String]) -> Int { types.reduce(0) { $0 + (reads[$1] ?? 0) } }
+}
+
+/// What a patched view body calls first (liveswap-thunk's token read): reads its type's token, which
+/// SwiftUI records as something that body depends on.
+@_silgen_name("liveswap_token_read")
+public func liveswapTokenRead(_ type: UnsafePointer<CChar>) {
+    guard Thread.isMainThread else { return }
+    let name = String(cString: type)
+    MainActor.assumeIsolated {
+        LiveswapTokens.reads[name, default: 0] += 1
+        LiveswapTokens.token(name).read()
+    }
+}
+
+extension UIHostingController: LiveswapRefreshable {
+    func liveswapRefresh() { rootView = rootView }
+}
+
+/// Reached from the constructor in entry.c, which runs before main(). Nothing starts until
+/// UIApplication has finished launching, so the app's own launch is not slowed or reordered.
+@_cdecl("liveswap_loader_entry")
+public func liveswap_loader_entry() {
+    NSLog("liveswap loader loaded, waiting for launch to finish")
+    NotificationCenter.default.addObserver(forName: UIApplication.didFinishLaunchingNotification,
+                                           object: nil, queue: .main) { _ in
+        MainActor.assumeIsolated { Liveswap.start() }
+    }
+}

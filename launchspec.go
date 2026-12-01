@@ -1,0 +1,216 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	udidRe = regexp.MustCompile(`^[0-9A-Fa-f-]{36}$`)
+	abiRe  = regexp.MustCompile(`^(arm64-v8a|x86_64)$`)
+)
+
+// launchSpecRequest is what loupe sends before a launch that names this
+// extension in "with" (loupe docs/extensions.md, Launch injection).
+type launchSpecRequest struct {
+	Target   string `json:"target"`
+	Platform string `json:"platform"`
+	Package  string `json:"package"`
+	UDID     string `json:"udid"`
+	Abi      string `json:"abi"`
+}
+
+// launchBuilds compiles the loader and agent once per simulator or ABI and
+// reuses the result for later launches.
+type launchBuilds struct {
+	srcDir, outDir string
+	mu             sync.Mutex
+	done           map[string]string
+}
+
+func newLaunchBuilds(srcDir, dataDir string) *launchBuilds {
+	return &launchBuilds{srcDir: srcDir, outDir: filepath.Join(dataDir, "launch"), done: map[string]string{}}
+}
+
+// build runs script with args once per key and returns want, which the script
+// must have written.
+func (b *launchBuilds) build(key, want string, script string, args ...string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if p, ok := b.done[key]; ok {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	cmd := exec.Command(filepath.Join(b.srcDir, script), args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%s: %v: %s", script, err, strings.TrimSpace(string(out)))
+	}
+	if _, err := os.Stat(want); err != nil {
+		return "", fmt.Errorf("%s ran but %s is missing", script, want)
+	}
+	b.done[key] = want
+	return want, nil
+}
+
+func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
+	var req launchSpecRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	b := s.launch
+	switch req.Platform {
+	case "ios-simulator":
+		if !udidRe.MatchString(req.UDID) {
+			http.Error(w, "udid must be a simulator UDID", http.StatusBadRequest)
+			return
+		}
+		out := filepath.Join(b.outDir, "ios", req.UDID)
+		dylib, err := b.build("ios/"+req.UDID, filepath.Join(out, "liveswap_loader.dylib"), "ios/loader/build.sh", req.UDID, out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.newLaunch()
+		s.recordLaunch(req)
+		writeJSON(w, http.StatusOK, map[string]any{"env": map[string]string{
+			"DYLD_INSERT_LIBRARIES": dylib,
+			"LIVESWAP_SERVER":       "http://" + s.cfg.Addr,
+		}})
+	case "android":
+		if !abiRe.MatchString(req.Abi) {
+			http.Error(w, "abi must be arm64-v8a or x86_64", http.StatusBadRequest)
+			return
+		}
+		so, err := b.build("agent/"+req.Abi, filepath.Join(b.outDir, "android", req.Abi, "libliveswap.so"),
+			"android/agent/build.sh", req.Abi, filepath.Join(b.outDir, "android", req.Abi))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		dex, err := b.build("runtime", filepath.Join(b.outDir, "android", "liveswap_runtime.dex"),
+			"android/runtime/build.sh", filepath.Join(b.outDir, "android"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.newLaunch()
+		s.recordLaunch(req)
+		s.startPrewarm()
+		// The abstract socket the runtime dials: loupe runs `adb reverse localabstract:<name>
+		// tcp:<our port>` on each launch, so the app needs no INTERNET permission.
+		sock := s.name()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"agent": map[string]any{
+				"so":      so,
+				"dex":     dex,
+				"options": map[string]string{"runtime": "@dex", "server": "local://" + sock},
+			},
+			"reverse": sock,
+		})
+	default:
+		http.Error(w, "platform must be ios-simulator or android", http.StatusBadRequest)
+	}
+}
+
+// defaultSrcDir is this package's source directory, where ios/ and android/
+// hold the loader and agent scripts. It is the path the binary was built from.
+func defaultSrcDir() string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "."
+	}
+	return filepath.Dir(file)
+}
+
+// newLaunch marks that loupe is about to start a new app process. The process
+// runs the installed build with no patches, so the next build must not diff
+// against the patches the previous process had: builders drop their saved
+// state when LIVESWAP_LAUNCH changes.
+func (s *Server) newLaunch() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.launchID = strconv.FormatInt(time.Now().UnixNano(), 10)
+}
+
+func (s *Server) currentLaunch() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.launchID
+}
+
+// startPrewarm runs the build command with LIVESWAP_PREWARM=1 for the launch
+// newLaunch just set, in the background: the Android builder takes the new
+// process's baseline and starts its warm compiler, so the launch's first apply
+// skips Gradle. One runs at a time; a launch that lands during one runs another
+// after it, for the newer launch id. Applies wait on buildMu meanwhile. A
+// failure is only logged: the apply then takes Gradle as before.
+func (s *Server) startPrewarm() {
+	s.prewarmMu.Lock()
+	defer s.prewarmMu.Unlock()
+	if s.prewarmDone != nil {
+		s.prewarmAgain = true
+		return
+	}
+	done := make(chan struct{})
+	s.prewarmDone = done
+	go func() {
+		for {
+			s.prewarm()
+			s.prewarmMu.Lock()
+			if !s.prewarmAgain {
+				s.prewarmDone = nil
+				s.prewarmMu.Unlock()
+				close(done)
+				return
+			}
+			s.prewarmAgain = false
+			s.prewarmMu.Unlock()
+		}
+	}()
+}
+
+func (s *Server) prewarm() {
+	s.buildMu.Lock()
+	defer s.buildMu.Unlock()
+	start := time.Now()
+	row := map[string]any{"t": start.UTC().Format(time.RFC3339Nano), "launch": s.currentLaunch()}
+	br, err := s.execBuild(context.Background(), s.cfg.BuildTimeout, "LIVESWAP_PREWARM=1")
+	row["ms"] = time.Since(start).Milliseconds()
+	if err != nil {
+		row["error"] = err.Error()
+		row["output"] = br.output
+		log.Printf("liveswap: prewarm: %v: %s", err, tail(br.output, 500))
+	} else {
+		row["result"] = br.notice
+	}
+	line, _ := json.Marshal(row)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prewarmLog != nil {
+		s.prewarmLog.Write(append(line, '\n'))
+	}
+}
+
+// waitPrewarm blocks until no prewarm runs. For tests.
+func (s *Server) waitPrewarm() {
+	s.prewarmMu.Lock()
+	done := s.prewarmDone
+	s.prewarmMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}

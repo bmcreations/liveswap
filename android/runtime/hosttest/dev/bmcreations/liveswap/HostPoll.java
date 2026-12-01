@@ -1,0 +1,41 @@
+package dev.bmcreations.liveswap;
+
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Runs the runtime's Poller and Http on the host JDK, for runtime_host_test.go.
+ *   HostPoll <base> <requests> <retryMs>
+ * Polls until it has sent <requests> GETs to /next, prints "APPLY <seq> <notice>" for each
+ * notice it is handed and POSTs a patch report for it to /report, as Liveswap.apply does.
+ */
+public final class HostPoll {
+    public static void main(String[] args) throws Exception {
+        final String base = args[0];
+        Poller p = new Poller(base, new Poller.Applier() {
+            @Override
+            public void apply(String notice, long seq) {
+                System.out.println("APPLY " + seq + " " + (notice.length() > 120 ? notice.substring(0, 120) + "... (" + notice.length() + " chars)" : notice));
+                String report = "{\"event\":\"patch\",\"seq\":" + seq + ",\"ok\":true,\"bytes\":" + notice.length() + "}";
+                try {
+                    Http.Reply r = Http.post(base + "/report", report.getBytes(StandardCharsets.UTF_8), Poller.READ_TIMEOUT_MS);
+                    System.out.println("REPORT " + r.code);
+                } catch (Exception e) {
+                    System.out.println("REPORT failed " + e);
+                }
+            }
+        }, new Poller.Log() {
+            @Override
+            public void i(String msg) {
+                System.out.println("I " + msg);
+            }
+
+            @Override
+            public void w(String msg) {
+                System.out.println("W " + msg);
+            }
+        });
+        p.retryMs = Long.parseLong(args[2]);
+        p.poll(Long.parseLong(args[1]));
+        System.out.println("DONE seq=" + p.seq);
+    }
+}
