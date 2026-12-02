@@ -28,9 +28,26 @@ type iosApp struct {
 	Product   string // FULL_PRODUCT_NAME, e.g. Porchlight.app
 	Exe       string // EXECUTABLE_NAME
 	Generated bool   // the .xcodeproj was generated from project.yml by this resolve
+	SDK       string // iphonesimulator or iphoneos; "" is the simulator
 }
 
-// iosSDK is the SDK liveswap builds iOS apps for: a simulator. A device takes -build-cmd.
+// sdk is the SDK a's builds and baseline are for.
+func (a *iosApp) sdk() string {
+	if a.SDK == "" {
+		return iosSDK
+	}
+	return a.SDK
+}
+
+// sdkFor is the SDK that builds the app for a launch's platform: iphoneos for a physical iPhone.
+func sdkFor(platform string) string {
+	if platform == "ios-device" {
+		return "iphoneos"
+	}
+	return iosSDK
+}
+
+// iosSDK is the SDK liveswap builds iOS apps for unless the launch was on a physical iPhone.
 const iosSDK = "iphonesimulator"
 
 // xcodegenPath is where Homebrew puts xcodegen, for a PATH without /opt/homebrew/bin.
@@ -39,7 +56,7 @@ var xcodegenPath = "/opt/homebrew/bin/xcodegen"
 // resolveIOS finds the Xcode project and scheme under dir that build the launched app, and the
 // builder that patches it: ios/builder/watch.py, with its state in dir/.build/liveswap.
 func (s *Server) resolveIOS(dir string, l launchRecord) (*project, *resolveError) {
-	app, rerr := s.findIOSApp(dir, l.Package)
+	app, rerr := s.findIOSApp(dir, l.Package, sdkFor(l.Platform))
 	if rerr != nil {
 		return nil, rerr
 	}
@@ -57,9 +74,11 @@ func (s *Server) resolveIOS(dir string, l launchRecord) (*project, *resolveError
 	src := s.srcDir()
 	return &project{
 		Spec: buildSpec{
-			Cmd: shellJoin("python3", filepath.Join(src, "ios", "builder", "watch.py"), "--once", "-"),
+			// A simulator patch is signed ad hoc ("-"); a device patch with the identity that signed
+			// the app, which execBuild puts in LIVESWAP_IDENTITY (deviceIdentity).
+			Cmd: shellJoin("python3", filepath.Join(src, "ios", "builder", "watch.py"), "--once") + ` "${LIVESWAP_IDENTITY:--}"`,
 			Dir: dir,
-			Env: []string{"LIVESWAP_PROJECT=" + dir, "LIVESWAP_MODULE=" + app.Module, "LIVESWAP_SDK=" + iosSDK, "LIVESWAP_THUNK=" + thunk},
+			Env: []string{"LIVESWAP_PROJECT=" + dir, "LIVESWAP_MODULE=" + app.Module, "LIVESWAP_SDK=" + app.sdk(), "LIVESWAP_THUNK=" + thunk},
 		},
 		Detected: map[string]any{"container": app.Container, "scheme": app.Scheme, "module": app.Module, "bundleId": l.Package,
 			"thunk": thunk, "xcodegen": app.Generated},
@@ -87,8 +106,8 @@ type iosCandidate struct {
 
 // findIOSApp is resolveIOS's search, cached per directory and bundle id: xcodebuild takes
 // seconds per scheme.
-func (s *Server) findIOSApp(dir, pkg string) (*iosApp, *resolveError) {
-	key := dir + "\x00" + pkg
+func (s *Server) findIOSApp(dir, pkg, sdk string) (*iosApp, *resolveError) {
+	key := dir + "\x00" + pkg + "\x00" + sdk
 	s.iosMu.Lock()
 	if a := s.iosCache[key]; a != nil && (isDir(a.Container) || isFile(filepath.Join(a.Container, "contents.xcworkspacedata"))) {
 		s.iosMu.Unlock()
@@ -142,7 +161,7 @@ func (s *Server) findIOSApp(dir, pkg string) (*iosApp, *resolveError) {
 				"(or fix the error), then apply again", c.container, err), nil}
 		}
 		for _, sch := range schemes {
-			sets, err := s.xcodeSettings(c.container, sch)
+			sets, err := s.xcodeSettings(c.container, sch, sdk)
 			if err != nil {
 				continue // a scheme that doesn't build for the simulator, e.g. a macOS tool
 			}
@@ -183,6 +202,7 @@ func (s *Server) findIOSApp(dir, pkg string) (*iosApp, *resolveError) {
 			"of the one you run", len(apps), pkg), map[string]any{"candidates": cs}}
 	}
 	a := apps[0].app
+	a.SDK = sdk
 	s.iosMu.Lock()
 	if s.iosCache == nil {
 		s.iosCache = map[string]*iosApp{}
@@ -297,8 +317,8 @@ type xcodeTargetSettings struct {
 	BuildSettings map[string]string
 }
 
-func (s *Server) xcodeSettings(c, scheme string) ([]xcodeTargetSettings, error) {
-	args := append([]string{"-showBuildSettings", "-json", "-scheme", scheme, "-sdk", iosSDK, "-configuration", "Debug"}, containerArgs(c)...)
+func (s *Server) xcodeSettings(c, scheme, sdk string) ([]xcodeTargetSettings, error) {
+	args := append([]string{"-showBuildSettings", "-json", "-scheme", scheme, "-sdk", sdk, "-configuration", "Debug"}, containerArgs(c)...)
 	out, err := s.runTool(2*time.Minute, filepath.Dir(c), "xcodebuild", args...)
 	if err != nil {
 		return nil, err
@@ -391,7 +411,8 @@ func baselineDir(p *project) string { return filepath.Join(p.Dir, ".build", "liv
 // reports at start, must include the build's executable and debug dylib.
 func (s *Server) bootstrapReason(p *project) string {
 	a, base := p.ios, baselineDir(p)
-	b, err := os.ReadFile(filepath.Join(base, "baseline-"+iosSDK+".args"))
+	sdk := a.sdk()
+	b, err := os.ReadFile(filepath.Join(base, "baseline-"+sdk+".args"))
 	if err != nil {
 		return "liveswap has not built this app yet"
 	}
@@ -399,7 +420,7 @@ func (s *Server) bootstrapReason(p *project) string {
 	if json.Unmarshal(b, &args) != nil || !sameBaselineArgs(p.Dir, args, a) {
 		return "liveswap's last build here was of another scheme or project"
 	}
-	if !isDir(filepath.Join(base, "baseline-"+iosSDK)) || !isFile(filepath.Join(base, "flags-"+iosSDK+".txt")) {
+	if !isDir(filepath.Join(base, "baseline-"+sdk)) || !isFile(filepath.Join(base, "flags-"+sdk+".txt")) {
 		return "liveswap's last build of this app did not finish"
 	}
 	built, err := builtUUIDs(p)
@@ -443,24 +464,36 @@ func sameBaselineArgs(dir string, args []string, a *iosApp) bool {
 }
 
 // writeBaselineArgs points the builder's rebuild (LIVESWAP_REBUILD=1, which reruns baseline.sh with
-// these arguments) at a's container and scheme, unless the saved ones already build them.
-func writeBaselineArgs(p *project) error {
-	f := filepath.Join(baselineDir(p), "baseline-"+iosSDK+".args")
+// these arguments) at a's container and scheme, unless the saved ones already build them. A phone
+// build is signed for team, the team that signed the app loupe launched: an unsigned app doesn't install.
+func writeBaselineArgs(p *project, team string) error {
+	f := filepath.Join(baselineDir(p), "baseline-"+p.ios.sdk()+".args")
+	var sign []string
+	if p.ios.sdk() == "iphoneos" && team != "" {
+		sign = []string{"DEVELOPMENT_TEAM=" + team, "CODE_SIGN_STYLE=Automatic", "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=Apple Development"}
+	}
 	var args []string
-	if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &args) == nil && sameBaselineArgs(p.Dir, args, p.ios) {
+	if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &args) == nil && sameBaselineArgs(p.Dir, args, p.ios) &&
+		(sign == nil || slices.Contains(args, sign[0])) {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(append(containerArgs(p.ios.Container), "-scheme", p.ios.Scheme))
+	b, _ := json.Marshal(append(append(containerArgs(p.ios.Container), "-scheme", p.ios.Scheme), sign...))
 	return os.WriteFile(f, append(b, '\n'), 0o644)
+}
+
+// builtApp is liveswap's own build of p's app, which baseline.sh puts under .build/liveswap.
+func builtApp(p *project) string {
+	sdk := p.ios.sdk()
+	return filepath.Join(baselineDir(p), "dd-"+sdk, "Build", "Products", "Debug-"+sdk, p.ios.Product)
 }
 
 // builtUUIDs are the LC_UUIDs of liveswap's build of p: the executable and, when Xcode split the
 // Debug build (ENABLE_DEBUG_DYLIB), <exe>.debug.dylib, which holds the app's code.
 func builtUUIDs(p *project) ([]string, error) {
-	app := filepath.Join(baselineDir(p), "dd-"+iosSDK, "Build", "Products", "Debug-"+iosSDK, p.ios.Product)
+	app := builtApp(p)
 	u, err := machoUUID(filepath.Join(app, p.ios.Exe))
 	if err != nil {
 		return nil, err

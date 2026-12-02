@@ -51,6 +51,19 @@ func answer(_ c: [String: Any]) -> Any {
     case "live":
         return LiveswapRedraw.live(full: c["full"] as! Bool, graph: c["graph"] as! Bool, tokens: c["tokens"] as? [String],
                                    live: Set(c["live"] as! [String])).sorted()
+    case "folder":
+        // data: notice.json's text, or null for no file; sizes: patch name -> bytes on disk.
+        let data = (c["data"] as? String).map { Data($0.utf8) }
+        let sizes = c["sizes"] as? [String: Int] ?? [:]
+        switch LiveswapFolder.check(data, launch: c["launch"] as? String, after: c["after"] as! Int, size: { sizes[$0] }) {
+        case .wait: return "wait"
+        case .arriving: return "arriving"
+        case .apply(let n): return "apply \(n["seq"]!)"
+        }
+    case "line":
+        return String(decoding: LiveswapFolder.line(c["fields"] as! [String: Any])!, as: UTF8.self)
+    case "reports":
+        return LiveswapFolder.reports(launch: c["launch"] as? String)
     case "descendant":
         let subject = subjects[c["subject"] as! String]!
         return Mirror(reflecting: subject).descendant(c["name"] as! String).map { "\($0)" } ?? NSNull()
@@ -244,6 +257,46 @@ class LogicTest(unittest.TestCase):
     def test_live_drops_a_type_the_patch_no_longer_lists(self):
         self.assertEqual(self.live(full=False, tokens=["App.Row"], live=["App.Row", "App.Screen"]), ["App.Row"])
         self.assertEqual(self.live(full=False, tokens=None, live=["App.Row"]), [])
+
+    def folder(self, notice, launch="L2", after=0, sizes=None):
+        data = notice if notice is None or isinstance(notice, str) else json.dumps(notice)
+        return self.ask(dict(op="folder", data=data, launch=launch, after=after,
+                             sizes={"Live_3.dylib": 100} if sizes is None else sizes))[0]
+
+    NOTICE = {"seq": 3, "name": "Live_3.dylib", "launch": "L2", "bytes": 100}
+
+    def test_folder_applies_a_whole_patch(self):
+        self.assertEqual(self.folder(self.NOTICE), "apply 3")
+
+    def test_folder_skips_an_earlier_launchs_notice(self):
+        # Files outlive the process: the notice from the last launch is still there at start.
+        self.assertEqual(self.folder(dict(self.NOTICE, launch="L1")), "wait")
+        self.assertEqual(self.folder({k: v for k, v in self.NOTICE.items() if k != "launch"}), "wait")
+
+    def test_folder_without_a_launch_takes_any(self):
+        self.assertEqual(self.folder(dict(self.NOTICE, launch="L1"), launch=None), "apply 3")
+
+    def test_folder_skips_an_applied_notice(self):
+        self.assertEqual(self.folder(self.NOTICE, after=3), "wait")
+
+    def test_folder_waits_for_the_patch_to_arrive(self):
+        self.assertEqual(self.folder(self.NOTICE, sizes={}), "arriving")
+        self.assertEqual(self.folder(self.NOTICE, sizes={"Live_3.dylib": 40}), "arriving")
+
+    def test_folder_waits_on_a_half_written_notice(self):
+        self.assertEqual(self.folder(None), "wait")
+        self.assertEqual(self.folder('{"seq": 3, "na'), "wait")
+
+    def test_folder_refuses_a_name_outside_patches(self):
+        for name in ("../loader.dylib", "a/b", "..", ""):
+            self.assertEqual(self.folder(dict(self.NOTICE, name=name), sizes={name: 100}), "wait", name)
+
+    def test_folder_report_lines_and_file(self):
+        self.assertEqual(self.ask(dict(op="line", fields={"seq": 3, "event": "patch"}))[0],
+                         '{"event":"patch","seq":3}\n')
+        self.assertEqual(self.ask(dict(op="reports", launch="L2"))[0], "reports-L2.jsonl")
+        self.assertEqual(self.ask(dict(op="reports", launch=None))[0], "reports.jsonl")
+        self.assertEqual(self.ask(dict(op="reports", launch="../x"))[0], "reports.jsonl")
 
 
 if __name__ == "__main__":

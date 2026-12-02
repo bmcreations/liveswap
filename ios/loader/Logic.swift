@@ -114,3 +114,58 @@ enum LiveswapRedraw {
         return full && graph ? have : live.intersection(have)
     }
 }
+
+/// The folder transport, for an app liveswap cannot reach over HTTP (a physical iPhone). liveswap
+/// writes into `LIVESWAP_DIR` in the app's container through loupe, and the loader polls it:
+///
+/// - `patches/<name>`: a patch dylib, written first.
+/// - `notice.json`: the notice `/next` would answer, written last, with `bytes`, the patch's size,
+///   and `launch`, the `LIVESWAP_LAUNCH` this process was started with.
+/// - `reports-<launch>.jsonl`: the loader's reports, one JSON object per line, appended. liveswap
+///   reads it from the offset it reached last time and keeps whole lines only.
+/// - `loaded`: the loader's pid, written as soon as it is loaded, for loupe to confirm.
+///
+/// Files outlive the process and loupe deletes nothing, so a notice from an earlier launch is still
+/// there when the app starts: the launch id, not a server counter, is what keeps it out.
+enum LiveswapFolder {
+    enum Verdict {
+        /// Nothing to apply: no file, a file being written, a notice from another launch, or one
+        /// already applied.
+        case wait
+        /// A notice for this launch whose patch has not all arrived: look again even if the notice
+        /// file does not change.
+        case arriving
+        case apply([String: Any])
+    }
+
+    /// What to do with notice.json's contents `data` after applying `seq`. `size` gives a patch
+    /// file's size, or nil when it is missing. `launch` nil (the env var unset, as when started by
+    /// hand) accepts any launch.
+    static func check(_ data: Data?, launch: String?, after seq: Int, size: (String) -> Int?) -> Verdict {
+        guard let data, let notice = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let next = notice["seq"] as? Int, next > seq,
+              let name = notice["name"] as? String, safe(name) else { return .wait }
+        if let launch, notice["launch"] as? String != launch { return .wait }
+        guard let have = size(name) else { return .arriving }
+        if let bytes = notice["bytes"] as? Int, have != bytes { return .arriving }
+        return .apply(notice)
+    }
+
+    /// A patch name is a file in `patches/`, never a path out of it.
+    static func safe(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    }
+
+    /// The reports file for a launch.
+    static func reports(launch: String?) -> String {
+        guard let launch, safe(launch) else { return "reports.jsonl" }
+        return "reports-\(launch).jsonl"
+    }
+
+    /// One report as a line of the reports file.
+    static func line(_ fields: [String: Any]) -> Data? {
+        guard var data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return nil }
+        data.append(0x0A)
+        return data
+    }
+}

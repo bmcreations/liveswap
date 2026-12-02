@@ -7,12 +7,13 @@ import SwiftUI
 import Observation
 import MachO
 
-/// Live patching for a simulator Debug build. Long-polls liveswap for patch dylibs,
-/// downloads each into Caches and `dlopen`s it. A patch carries `@_dynamicReplacement` bodies for
+/// Live patching for a Debug build. Long-polls liveswap for patch dylibs, downloads each into
+/// Caches and `dlopen`s it; or, with `LIVESWAP_DIR` set, polls that folder (`LiveswapFolder`). A patch carries `@_dynamicReplacement` bodies for
 /// functions in the app, which works because the app was built with `-enable-implicit-dynamic`.
 ///
 /// The server is `LIVESWAP_SERVER` in the launch environment, then `LiveswapServer` in
-/// UserDefaults, then `defaultServer`. The loader exists only when injected, so an app that is not
+/// UserDefaults, then `defaultServer`. `LIVESWAP_DIR` wins over all three: a physical iPhone cannot
+/// reach liveswap on the Mac's loopback, so liveswap writes patches into the app's container instead. The loader exists only when injected, so an app that is not
 /// launched with it never fetches code.
 ///
 /// The host here is an IP address, which ATS does not apply to.
@@ -32,9 +33,15 @@ enum Liveswap {
     static func start() {
         guard !started else { return }
         started = true
-        let base = server
-        NSLog("liveswap loader started: polling %@", base)
-        Task.detached(priority: .utility) { await Poller(base: base).run() }
+        let env = ProcessInfo.processInfo.environment
+        let source: Poller.Source
+        if let dir = env["LIVESWAP_DIR"], !dir.isEmpty {
+            source = .folder(URL(fileURLWithPath: dir, isDirectory: true), launch: env["LIVESWAP_LAUNCH"])
+        } else {
+            source = .http(server)
+        }
+        NSLog("liveswap loader started: polling %@", source.label)
+        Task.detached(priority: .utility) { await Poller(source).run() }
     }
 
     /// Called after a patch loads, on the main actor. A replaced `body` only takes effect when SwiftUI
@@ -103,8 +110,22 @@ enum Liveswap {
         }
     }
 
-    private final class Poller: @unchecked Sendable {
-        let base: String
+    fileprivate final class Poller: @unchecked Sendable {
+        enum Source {
+            case http(String)
+            /// `LiveswapFolder`: the folder, and `LIVESWAP_LAUNCH`.
+            case folder(URL, launch: String?)
+
+            var label: String {
+                switch self {
+                case .http(let base): return base
+                case .folder(let dir, _): return dir.path
+                }
+            }
+        }
+
+        let source: Source
+        /// Where downloaded patches go (HTTP only).
         let dir: URL
         /// Each type's digest in the last patch this process loaded (see `changed`). Empty at launch:
         /// the process runs the installed build.
@@ -112,16 +133,18 @@ enum Liveswap {
         /// The types whose views read their redraw token (`LiveswapRedraw.live`).
         var live: Set<String> = []
 
-        init(base: String) {
-            self.base = base
+        init(_ source: Source) {
+            self.source = source
             dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("liveswap", isDirectory: true)
-            try? FileManager.default.removeItem(at: dir)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if case .http = source {
+                try? FileManager.default.removeItem(at: dir)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
         }
 
         func run() async {
-            NSLog("liveswap: polling %@", base)
+            NSLog("liveswap: polling %@", source.label)
             // weakCheck tells the extension this loader looks up a notice's weak names before
             // dlopen, so the builder can leave them unresolved.
             // tokens: this loader has liveswap_token_read, so a patch's view bodies can read a redraw token.
@@ -132,7 +155,9 @@ enum Liveswap {
             // Start from the server's counter, as the Android client does:
             // /next?after=0 answers the last notice at once, which would put a
             // patch published before this launch over a freshly built app.
-            var seq = await startSeq()
+            // The folder has no counter; its notices carry the launch id instead.
+            guard case .http(let base) = source else { return await runFolder() }
+            var seq = await startSeq(base)
             while true {
                 guard let url = URL(string: base + "/next?after=\(seq)") else { return }
                 var req = URLRequest(url: url)
@@ -160,9 +185,40 @@ enum Liveswap {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     continue
                 }
-                await apply(name, seq: seq, weak: notice["weak"], types: notice["types"] as? [String],
-                            digests: notice["digests"] as? [String: String], tokens: notice["tokens"] as? [String],
-                            untyped: notice["untyped"] as? Bool ?? false)
+                await apply(name, seq: seq, notice: notice)
+            }
+        }
+
+        /// `LiveswapFolder`: looks at notice.json every 150 ms and reads it when its date or size
+        /// moved, or while its patch is still arriving.
+        private func runFolder() async {
+            guard case .folder(let folder, let launch) = source else { return }
+            let notice = folder.appendingPathComponent("notice.json")
+            let patches = folder.appendingPathComponent("patches", isDirectory: true)
+            func size(_ path: String) -> Int? {
+                ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue
+            }
+            func stamp() -> String {
+                let a = try? FileManager.default.attributesOfItem(atPath: notice.path)
+                return "\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) \(size(notice.path) ?? -1)"
+            }
+            var seq = 0, seen = "", arriving = false
+            while true {
+                let now = stamp()
+                if now != seen || arriving {
+                    seen = now
+                    switch LiveswapFolder.check(try? Data(contentsOf: notice), launch: launch, after: seq,
+                                                size: { size(patches.appendingPathComponent($0).path) }) {
+                    case .wait: arriving = false
+                    case .arriving: arriving = true
+                    case .apply(let n):
+                        arriving = false
+                        seq = n["seq"] as! Int
+                        await apply(n["name"] as! String, seq: seq, notice: n)
+                        continue
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
             }
         }
 
@@ -198,7 +254,7 @@ enum Liveswap {
         }
 
         // startSeq is the server's counter, retried until the server answers.
-        func startSeq() async -> Int {
+        func startSeq(_ base: String) async -> Int {
             while true {
                 if let url = URL(string: base + "/seq"),
                    let (data, resp) = try? await URLSession.shared.data(from: url),
@@ -211,8 +267,10 @@ enum Liveswap {
             }
         }
 
-        private func apply(_ name: String, seq: Int, weak: Any?, types: [String]?, digests: [String: String]?,
-                           tokens: [String]?, untyped: Bool) async {
+        private func apply(_ name: String, seq: Int, notice: [String: Any]) async {
+            let weak = notice["weak"], types = notice["types"] as? [String]
+            let digests = notice["digests"] as? [String: String], tokens = notice["tokens"] as? [String]
+            let untyped = notice["untyped"] as? Bool ?? false
             let started = Date()
             let missing = Self.missing(weak: weak)
             if !missing.isEmpty {
@@ -222,18 +280,27 @@ enum Liveswap {
                               "missing": Array(missing.prefix(5)), "error": "weak symbol \(missing[0])\(more) not loaded"])
                 return
             }
-            guard let url = URL(string: base + "/patches/" + name),
-                  let (data, resp) = try? await URLSession.shared.data(from: url),
-                  (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "download failed"])
-                return
+            let dest: URL, bytes: Int
+            switch source {
+            case .http(let base):
+                guard let url = URL(string: base + "/patches/" + name),
+                      let (data, resp) = try? await URLSession.shared.data(from: url),
+                      (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                    await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "download failed"])
+                    return
+                }
+                dest = dir.appendingPathComponent(name)
+                do { try data.write(to: dest) } catch {
+                    await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "write: \(error)"])
+                    return
+                }
+                bytes = data.count
+            case .folder(let folder, _):
+                // liveswap wrote the patch, signed for the app's team, before the notice.
+                dest = folder.appendingPathComponent("patches", isDirectory: true).appendingPathComponent(name)
+                bytes = (notice["bytes"] as? Int) ?? 0
             }
             let downloadMs = Int(Date().timeIntervalSince(started) * 1000)
-            let dest = dir.appendingPathComponent(name)
-            do { try data.write(to: dest) } catch {
-                await report(["event": "patch", "seq": seq, "name": name, "ok": false, "error": "write: \(error)"])
-                return
-            }
             let t0 = Date()
             guard dlopen(dest.path, RTLD_NOW | RTLD_GLOBAL) != nil else {
                 let err = String(cString: dlerror())
@@ -242,6 +309,7 @@ enum Liveswap {
                 return
             }
             let loadMs = Int(Date().timeIntervalSince(t0) * 1000)
+            if case .folder = source { Self.dropOtherPatches(keeping: dest) }
             let (refresh, unchanged) = Self.changed(types: types, digests: digests, loaded: loaded)
             // Only now: a patch refused above changed nothing in the app.
             loaded = digests ?? [:]
@@ -252,9 +320,9 @@ enum Liveswap {
             let (redraw, uikit, scrolls, refreshMs) = (refreshed.redraw, refreshed.uikit, refreshed.scrolls, refreshed.ms)
             live = LiveswapRedraw.live(full: full != nil, graph: redraw == "graph", tokens: tokens, live: live)
             let shownMs = Int(Date().timeIntervalSince(started) * 1000)
-            NSLog("liveswap: %@ applied, %d bytes, download %dms, dlopen %dms, UIKit %@", name, data.count, downloadMs,
+            NSLog("liveswap: %@ applied, %d bytes, download %dms, dlopen %dms, UIKit %@", name, bytes, downloadMs,
                   loadMs, uikit.map { "\($0)" } ?? "not refreshed")
-            var fields: [String: Any] = ["event": "patch", "seq": seq, "name": name, "ok": true, "bytes": data.count,
+            var fields: [String: Any] = ["event": "patch", "seq": seq, "name": name, "ok": true, "bytes": bytes,
                                          "downloadMs": downloadMs, "loadMs": loadMs, "shownMs": shownMs,
                                          "refreshMs": refreshMs, "redraw": redraw, "scrollsRestored": scrolls.restored,
                                          "scrollsWaiting": scrolls.waiting]
@@ -270,12 +338,38 @@ enum Liveswap {
             }
         }
 
+        /// Deletes the folder's other patches once `kept` has loaded. Each patch holds every edit since
+        /// the baseline, so no older one is needed again, and loupe can't delete files in the container.
+        /// A loaded image stays mapped after its file goes.
+        private static func dropOtherPatches(keeping kept: URL) {
+            let patches = kept.deletingLastPathComponent()
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: patches.path)) ?? [] where f != kept.lastPathComponent {
+                try? FileManager.default.removeItem(at: patches.appendingPathComponent(f))
+            }
+        }
+
         private func report(_ fields: [String: Any]) async {
-            guard let url = URL(string: base + "/report") else { return }
+            if case .folder(let folder, let launch) = source {
+                Self.append(fields, to: folder.appendingPathComponent(LiveswapFolder.reports(launch: launch)))
+                return
+            }
+            guard case .http(let base) = source, let url = URL(string: base + "/report") else { return }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.httpBody = try? JSONSerialization.data(withJSONObject: fields)
             _ = try? await URLSession.shared.data(for: req)
+        }
+
+        /// Appends one line. Only this task writes the file, so the lines never interleave.
+        private static func append(_ fields: [String: Any], to file: URL) {
+            guard let line = LiveswapFolder.line(fields) else { return }
+            if !FileManager.default.fileExists(atPath: file.path) {
+                FileManager.default.createFile(atPath: file.path, contents: nil)
+            }
+            guard let h = try? FileHandle(forWritingTo: file) else { return }
+            defer { try? h.close() }
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: line)
         }
     }
 }
@@ -791,6 +885,12 @@ extension UIHostingController: LiveswapRefreshable {
 @_cdecl("liveswap_loader_entry")
 public func liveswap_loader_entry() {
     NSLog("liveswap loader loaded, waiting for launch to finish")
+    // loupe confirms the load from this file, so it is written now rather than after launch.
+    if let dir = ProcessInfo.processInfo.environment["LIVESWAP_DIR"], !dir.isEmpty {
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder.appendingPathComponent("patches"), withIntermediateDirectories: true)
+        try? Data("\(getpid())".utf8).write(to: folder.appendingPathComponent("loaded"), options: .atomic)
+    }
     NotificationCenter.default.addObserver(forName: UIApplication.didFinishLaunchingNotification,
                                            object: nil, queue: .main) { _ in
         MainActor.assumeIsolated { Liveswap.start() }

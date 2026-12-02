@@ -38,6 +38,10 @@ type Config struct {
 	// ProxySecret is handed to loupe at registration; loupe sends it as X-Loupe-Proxy-Secret on
 	// each call it passes through /api/ext/<name>/, where the caller's bearer token is removed.
 	ProxySecret string
+	// IOSDevice answers launches on a physical iPhone ("ios-device") with the loader and the folder
+	// transport (device.go) instead of declining them. Off until an apply has worked on a phone.
+	IOSDevice  bool
+	DevicePoll time.Duration // how often to read a phone's reports file while waiting on one; 0 is 250ms
 }
 
 // Server speaks the liveswap protocol the debug apps poll, and runs /apply.
@@ -78,7 +82,8 @@ type Server struct {
 	lastLaunch  launchRecord        // the last /launch-spec request; the fallback repeats it
 	pending     bool                // a fallback's build replaced the baseline but its app has not reported
 	startWaiter chan map[string]any // the fallback waiting for a start report
-	pollStarted time.Time           // when the latest /next began
+	pollStarted time.Time           // when the latest /next began, or a phone's reports were last read
+	pumpStop    context.CancelFunc  // stops reading the reports of the last launch on a phone
 
 	proj      *project // project mode: what the last /apply's project resolved to; nil before one
 	uuids     []string // the LC_UUIDs of the app's own images, from its last baseline report (iOS)
@@ -133,6 +138,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	s.loadLaunch()
 	s.loadLoader()
+	if l, ok := s.launchRecorded(); ok && l.Platform == "ios-device" && cfg.IOSDevice {
+		s.startReportPump(l, s.currentLaunch())
+	}
 	return s, nil
 }
 
@@ -289,6 +297,13 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &rec) != nil {
 		rec = map[string]any{"raw": string(raw)}
 	}
+	s.ingestReport(rec)
+	w.WriteHeader(204)
+}
+
+// ingestReport takes one report from the app's loader: a POST to /report, or a line of the reports
+// file on a phone (startReportPump).
+func (s *Server) ingestReport(rec map[string]any) {
 	rec["receivedAt"] = time.Now().UnixMilli()
 	line, _ := json.Marshal(rec)
 	s.mu.Lock()
@@ -330,7 +345,6 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
-	w.WriteHeader(204)
 }
 
 // expectReport registers interest in the patch report for seq. Call it before
