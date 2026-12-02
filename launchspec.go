@@ -160,13 +160,13 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 // launch by default and treats a 204 as "not for this app": Apple's own apps run no code
 // liveswap can build. A platform liveswap has no loader for is declined too, so a default launch
 // there goes ahead without liveswap instead of failing. A physical iPhone ("ios-device") is one
-// unless device (-ios-device) is on.
+// when device is off (-ios-device=false).
 func declines(req launchSpecRequest, device bool) string {
 	switch req.Platform {
 	case "ios-simulator", "android":
 	case "ios-device":
 		if !device {
-			return "liveswap on a physical iPhone is experimental; start liveswap with -ios-device to try it"
+			return "liveswap was started with -ios-device=false, so it skips physical iPhones"
 		}
 	default:
 		return fmt.Sprintf("liveswap has no loader for platform %q", req.Platform)

@@ -45,7 +45,7 @@ func main() {
 	flag.StringVar(&c.Name, "name", "liveswap", "name to register with loupe: a launch names it in \"with\", and it is the Android socket. Two liveswap servers on one loupe need two names")
 	flag.BoolVar(&c.Fallback, "rebuild-fallback", os.Getenv("LIVESWAP_REBUILD_FALLBACK") != "0", "when the builder refuses an edit a patch can't carry, build the whole app, install it and relaunch it through loupe (default on; LIVESWAP_REBUILD_FALLBACK=0 or /apply?fallback=0 turns it off)")
 	flag.DurationVar(&c.RebuildTimeout, "rebuild-timeout", 20*time.Minute, "timeout for the fallback's full build")
-	flag.BoolVar(&c.IOSDevice, "ios-device", os.Getenv("LIVESWAP_IOS_DEVICE") == "1", "load liveswap into launches on a physical iPhone, which reads patches from a folder in the app's container through loupe (experimental; off declines those launches)")
+	flag.BoolVar(&c.IOSDevice, "ios-device", os.Getenv("LIVESWAP_IOS_DEVICE") != "0", "load liveswap into launches on a physical iPhone, which reads patches from a folder in the app's container through loupe (false, or LIVESWAP_IOS_DEVICE=0, declines those launches)")
 	flag.DurationVar(&c.DevicePoll, "device-poll", 250*time.Millisecond, "how often to read a phone app's reports file while a report is due")
 	flag.DurationVar(&c.RelaunchTimeout, "relaunch-timeout", 2*time.Minute, "how long the fallback waits for the relaunched app's first report")
 	flag.Parse()

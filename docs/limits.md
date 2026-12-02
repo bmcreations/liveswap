@@ -2,7 +2,7 @@
 
 ## What gets patched
 
-- A physical iPhone needs `-ios-device` and a loupe with the app-file routes
+- A physical iPhone needs a loupe with the app-file routes
   (`PUT`/`GET /api/app-file`). Patches and reports go through files in the app's container, and
   each loupe call to the phone takes 0.15 to 0.5 s. The Android routes haven't run on a physical
   device.

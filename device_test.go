@@ -217,7 +217,7 @@ func TestLaunchSpecForAPhone(t *testing.T) {
 	}
 }
 
-// Without -ios-device a phone launch goes ahead without liveswap.
+// With -ios-device=false a phone launch goes ahead without liveswap.
 func TestLaunchSpecDeclinesAPhoneWithoutTheFlag(t *testing.T) {
 	s := &Server{cfg: Config{Addr: "127.0.0.1:1"}, launch: newLaunchBuilds(t.TempDir(), t.TempDir())}
 	w := httptest.NewRecorder()
