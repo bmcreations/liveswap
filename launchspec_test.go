@@ -13,7 +13,6 @@ func TestLaunchSpecRefusesBadInput(t *testing.T) {
 	s := &Server{cfg: Config{Addr: "127.0.0.1:1"}, launch: newLaunchBuilds(t.TempDir(), t.TempDir())}
 	for _, body := range []string{
 		`not json`,
-		`{"platform":"windows"}`,
 		`{"platform":"ios-simulator","udid":"../../etc"}`,
 		`{"platform":"ios-simulator","udid":"00000000-0000-0000-0000-000000000000; rm -rf /"}`,
 		`{"platform":"android","abi":"armeabi-v7a"}`,
@@ -24,6 +23,25 @@ func TestLaunchSpecRefusesBadInput(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: got %d %q, want 400", body, w.Code, w.Body.String())
 		}
+	}
+}
+
+// loupe injects liveswap into every launch by default, so a platform liveswap has no loader for
+// must be declined with a 204, which launches the app without it, never refused.
+func TestLaunchSpecDeclinesAPlatformWithoutALoader(t *testing.T) {
+	s := &Server{cfg: Config{Addr: "127.0.0.1:1"}, launch: newLaunchBuilds(t.TempDir(), t.TempDir())}
+	for _, body := range []string{
+		`{"target":"ios:PHONE","platform":"ios-device","package":"com.x","udid":"PHONE","team":"TEAM"}`,
+		`{"platform":"windows"}`,
+	} {
+		w := httptest.NewRecorder()
+		s.handleLaunchSpec(w, httptest.NewRequest("POST", "/launch-spec", strings.NewReader(body)))
+		if w.Code != http.StatusNoContent || w.Header().Get("X-Liveswap-Declined") == "" {
+			t.Errorf("%s: got %d %q, want 204 with X-Liveswap-Declined", body, w.Code, w.Body.String())
+		}
+	}
+	if _, ok := s.launchRecorded(); ok {
+		t.Error("a declined launch was recorded")
 	}
 }
 

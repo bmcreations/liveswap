@@ -135,8 +135,15 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 
 // declines is why liveswap has nothing for a launch, or "". loupe injects liveswap into every
 // launch by default and treats a 204 as "not for this app": Apple's own apps run no code
-// liveswap can build.
+// liveswap can build. A platform liveswap has no loader for, such as a physical iPhone
+// ("ios-device"), is declined too, so a default launch there goes ahead without liveswap
+// instead of failing.
 func declines(req launchSpecRequest) string {
+	switch req.Platform {
+	case "ios-simulator", "android":
+	default:
+		return fmt.Sprintf("liveswap has no loader for platform %q", req.Platform)
+	}
 	if req.Platform == "ios-simulator" && strings.HasPrefix(req.Package, "com.apple.") {
 		return "Apple's own app"
 	}

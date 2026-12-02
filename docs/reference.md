@@ -272,7 +272,7 @@ directly. `/patches/` lists its directory too and stays open because the app has
 `POST /launch-spec` takes none because loupe calls it without credentials. It builds the loader or
 agent for the target it names, at most once per key, and answers file paths, so any local process
 can make it build. It answers 204 for an app it has nothing for, such as an iOS `com.apple.*`
-system app, and loupe launches that app without it. A declined launch leaves liveswap's record of
+system app or any app on a physical iPhone (`ios-device`), and loupe launches that app without it. A declined launch leaves liveswap's record of
 the last launched app alone.
 
 ```sh
