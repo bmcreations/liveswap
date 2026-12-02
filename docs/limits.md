@@ -2,8 +2,10 @@
 
 ## What gets patched
 
-- Simulators and emulators only. There is no route to a physical iPhone yet, and the Android
-  routes haven't run on a physical device.
+- A physical iPhone needs `-ios-device` and a loupe with the app-file routes
+  (`PUT`/`GET /api/app-file`). Patches and reports go through files in the app's container, and
+  each loupe call to the phone takes 0.15 to 0.5 s. The Android routes haven't run on a physical
+  device.
 - iOS patches replace function and computed-property bodies. The builder refuses a change to a
   stored property, type, signature, conformance or initializer, or to a file in a Swift package.
 - On Android the builder refuses a change to a class initializer, such as a top-level or companion
@@ -52,8 +54,7 @@
   the rest of the plan.
 - On iOS, `changed` is effectively gone: the simulator screenshot takes longer than a warm build,
   so the before-shot is late on almost every apply.
-- Physical iPhones: no route is proven. One candidate is `devicectl device process launch
-  --environment-variables` with a loader signed by the app's team, falling back to linking the
-  loader through `OTHER_LDFLAGS` on Debug only.
+- On a physical iPhone, an app that was killed still reads as polling, because its reports file
+  outlives it. An apply then waits for a report and ends in 504 `noReport`.
 
 The UIKit refresh has its own limits, at the end of [Refreshing UIKit screens](notes/uikit-refresh.md).
