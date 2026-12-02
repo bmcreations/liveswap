@@ -359,7 +359,7 @@ func TestLaunchSpecRecordsTheLaunchAndNamesTheSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l, ok := s2.launchRecorded(); !ok || l != (launchRecord{"avd:P", "android", "com.x"}) {
+	if l, ok := s2.launchRecorded(); !ok || l != (launchRecord{Target: "avd:P", Platform: "android", Package: "com.x"}) {
 		t.Errorf("launch after restart = %+v %v", l, ok)
 	}
 }

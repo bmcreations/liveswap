@@ -2,3 +2,4 @@
 /liveswap
 /.build/
 __pycache__/
+.claude/

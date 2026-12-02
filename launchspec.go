@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -71,6 +70,13 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if why := declines(req); why != "" {
+		// Nothing to load: loupe launches the app without liveswap. The launch record stays the
+		// last app liveswap did launch, so a fallback still relaunches that one.
+		w.Header().Set("X-Liveswap-Declined", why)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	b := s.launch
 	switch req.Platform {
 	case "ios-simulator":
@@ -86,6 +92,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		}
 		s.newLaunch()
 		s.recordLaunch(req)
+		s.warmIOS()
 		writeJSON(w, http.StatusOK, map[string]any{"env": map[string]string{
 			"DYLD_INSERT_LIBRARIES": dylib,
 			"LIVESWAP_SERVER":       "http://" + s.cfg.Addr,
@@ -124,6 +131,16 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "platform must be ios-simulator or android", http.StatusBadRequest)
 	}
+}
+
+// declines is why liveswap has nothing for a launch, or "". loupe injects liveswap into every
+// launch by default and treats a 204 as "not for this app": Apple's own apps run no code
+// liveswap can build.
+func declines(req launchSpecRequest) string {
+	if req.Platform == "ios-simulator" && strings.HasPrefix(req.Package, "com.apple.") {
+		return "Apple's own app"
+	}
+	return ""
 }
 
 // defaultSrcDir is this package's source directory, where ios/ and android/
@@ -188,9 +205,18 @@ func (s *Server) prewarm() {
 	defer s.buildMu.Unlock()
 	start := time.Now()
 	row := map[string]any{"t": start.UTC().Format(time.RFC3339Nano), "launch": s.currentLaunch()}
-	br, err := s.execBuild(context.Background(), s.cfg.BuildTimeout, "LIVESWAP_PREWARM=1")
+	sp, ok := s.currentSpec()
+	var br *buildResult
+	var err error
+	if ok {
+		br, err = s.execBuild(s.stopCtx(), sp, s.cfg.BuildTimeout, "LIVESWAP_PREWARM=1")
+	}
 	row["ms"] = time.Since(start).Milliseconds()
-	if err != nil {
+	if !ok {
+		// Project mode before an /apply has named this app's project: its first apply takes the
+		// baseline itself, as one with no prewarm does.
+		row["skipped"] = "no project resolved for this launch yet"
+	} else if err != nil {
 		row["error"] = err.Error()
 		row["output"] = br.output
 		log.Printf("liveswap: prewarm: %v: %s", err, tail(br.output, 500))

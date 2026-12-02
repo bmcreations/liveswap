@@ -1,0 +1,59 @@
+# Limits
+
+## What gets patched
+
+- Simulators and emulators only. There is no route to a physical iPhone yet, and the Android
+  routes haven't run on a physical device.
+- iOS patches replace function and computed-property bodies. The builder refuses a change to a
+  stored property, type, signature, conformance or initializer, or to a file in a Swift package.
+- On Android the builder refuses a change to a class initializer, such as a top-level or companion
+  `val`. An edit inside the composable that owns a `remember` resets that state.
+- A refused edit falls back to the app's incremental build, an install and a relaunch: 4 to 7 s on
+  the test apps, and navigation, `@State` and `remember` values start over. `?fallback=0` on one
+  apply, or `-rebuild-fallback=false`, answers 422 with the refusal instead.
+- The SwiftUI redraw uses AttributeGraph internals, not API. When their layout doesn't match, the
+  loader hands the hosting controllers their root view instead, and `report.redraw` says
+  `"fallback"`.
+- A rebuilt UIKit controller loses what lived only on its old view, such as a table's scroll
+  position.
+- One app per extension. A second liveswap on the same loupe needs its own `-name`, `-addr` and
+  `-data-dir`.
+
+## Not yet done
+
+- A relaunch drops the patches the old process had. On iOS the next apply carries them all again,
+  since each patch is built against the baseline. On Android it does too when the builder has the
+  classes that match the installed APK (see "[Android warm compiler](notes/android-warm-compiler.md)"). It doesn't have them when
+  Gradle compiled into the classes directory after the install and before the first launch through
+  loupe; then the notice's `warning` says so. "[Builder contract](reference.md#builder-contract)" says how to clear it.
+- An app that loupe launched without liveswap (`-with none`, `"with": []`, or a launch outside
+  loupe) still needs `attach.sh`, and again after
+  each relaunch. The rebuild fallback can't relaunch such an app: with no launch recorded, a
+  refused edit answers 409 `noLaunch`.
+- The rebuild fallback has run on one simulator and one emulator, with incremental builds of the
+  two test apps in "[Rebuild fallback](notes/rebuild-fallback.md)". A patch the Android app rejects (409 `needsRebuild`) doesn't
+  fall back. The Android builder doesn't refuse a class's first initializer, such as a file's first
+  top-level `val`, so that edit goes out as a patch and doesn't fall back either; what the app does
+  with that patch hasn't been run.
+- The Android warm compiler covers Kotlin sources under one module's `--src`. A Java source change
+  there goes through Gradle. Its source check doesn't look outside `--src`, so an edit to another
+  module doesn't send the apply to Gradle; multi-module projects haven't been tried.
+- The warm compiler is replaced only when a settings or build script, `gradle.properties`,
+  `local.properties` or `gradle/libs.versions.toml` changes (root and module). A change in
+  `buildSrc` or a convention plugin leaves it compiling with the old arguments until it idles out.
+- The Android runtime opens one connection per class file. Over the local socket a launch through
+  loupe sets up (`adb reverse localabstract:liveswap`), downloading all 19 classes of a notice
+  took 30 to 60 ms. Over `10.0.2.2`, which the `attach.sh` examples use, each connection took about
+  500 ms in the [attach probe run](notes/android-attach.md); one connection for a notice's files would pay that once.
+- The iOS toolchain holder and `-ignore_auto_link` have run with one app (the [porchlight](https://github.com/bmcreations/porchlight) sample app) on one
+  simulator. An app with an older deployment target, whose objects ask for Swift's static
+  compatibility libraries, hasn't been tried; if its patch fails to load, the auto-link retry
+  should catch it. A missing weak symbol costs one extra build, and a strong one costs auto-link for
+  the rest of the plan.
+- On iOS, `changed` is effectively gone: the simulator screenshot takes longer than a warm build,
+  so the before-shot is late on almost every apply.
+- Physical iPhones: no route is proven. One candidate is `devicectl device process launch
+  --environment-variables` with a loader signed by the app's team, falling back to linking the
+  loader through `OTHER_LDFLAGS` on Debug only.
+
+The UIKit refresh has its own limits, at the end of [Refreshing UIKit screens](notes/uikit-refresh.md).

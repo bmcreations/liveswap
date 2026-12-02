@@ -20,6 +20,7 @@ import (
 // agent holds stays theirs.
 type loupeClient struct {
 	base, token string
+	secret      string // the proxy secret registration hands loupe; see register
 	hc          *http.Client
 	slow        *http.Client // install and launch, which take longer than a shot; bounded by their context
 }
@@ -166,9 +167,19 @@ func (c *loupeClient) ui(target string, from http.Header) (json.RawMessage, erro
 
 // register tells loupe where this extension listens and that a launch may
 // name it in "with", so loupe asks /launch-spec what to load into the app.
+// With a proxy secret, loupe sends it as X-Loupe-Proxy-Secret on every call
+// it passes through /api/ext/<name>/, in place of the caller's credentials.
 func (c *loupeClient) register(listen, name string) error {
-	body, _ := json.Marshal(map[string]any{"name": name, "url": "http://" + listen, "label": name, "launch": true})
-	req, err := http.NewRequest(http.MethodPost, c.base+"/api/extensions", bytes.NewReader(body))
+	return c.registerCtx(context.Background(), listen, name)
+}
+
+func (c *loupeClient) registerCtx(ctx context.Context, listen, name string) error {
+	m := map[string]any{"name": name, "url": "http://" + listen, "label": name, "launch": true}
+	if c.secret != "" {
+		m["proxySecret"] = c.secret
+	}
+	body, _ := json.Marshal(m)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/extensions", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -188,12 +199,46 @@ func (c *loupeClient) register(listen, name string) error {
 	return nil
 }
 
-// keepRegistered registers now and then every 30s, inside loupe's 90s
-// expiry, so a loupe restart or a missed renewal heals on its own.
-func (c *loupeClient) keepRegistered(listen, name string, logf func(string, ...any)) {
+// deregister removes this extension from loupe, so a launch stops naming it
+// as soon as it stops. A 404 (never registered, or expired) is not an error.
+func (c *loupeClient) deregister(name string) error {
+	req, err := http.NewRequest(http.MethodDelete, c.base+"/api/extensions?"+url.Values{"name": {name}}.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := c.hc.Do(req.WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 && resp.StatusCode != 404 {
+		return &statusError{"/api/extensions", resp.StatusCode, string(bytes.TrimSpace(b))}
+	}
+	return nil
+}
+
+// keepRegistered registers every registerEvery, inside loupe's 90s expiry, so
+// a loupe restart or a missed renewal heals on its own. The caller registers
+// once first. It stops when ctx is done, abandoning a registration in flight,
+// so nothing re-registers after a deregister that follows.
+func (c *loupeClient) keepRegistered(ctx context.Context, listen, name string, logf func(string, ...any)) {
 	failing := false
 	for {
-		if err := c.register(listen, name); err != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(registerEvery):
+		}
+		if err := c.registerCtx(ctx, listen, name); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if !failing {
 				logf("liveswap: registering with loupe: %v", err)
 			}
@@ -202,6 +247,7 @@ func (c *loupeClient) keepRegistered(listen, name string, logf func(string, ...a
 			logf("liveswap: registered with loupe")
 			failing = false
 		}
-		time.Sleep(30 * time.Second)
 	}
 }
+
+var registerEvery = 30 * time.Second
