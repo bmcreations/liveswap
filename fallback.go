@@ -65,7 +65,8 @@ type launchRecord struct {
 	Target   string `json:"target"`
 	Platform string `json:"platform"`
 	Package  string `json:"package"`
-	UDID     string `json:"udid,omitempty"` // the simulator's, for an iOS launch
+	UDID     string `json:"udid,omitempty"` // the simulator's or phone's, for an iOS launch
+	Team     string `json:"team,omitempty"` // the app's signing team, for a launch on a phone
 }
 
 // udid is the simulator the launch ran on: the recorded UDID, or the one a sim:<udid> target names
@@ -91,7 +92,7 @@ func (s *Server) recordLaunch(req launchSpecRequest) {
 	if req.Package == "" {
 		return
 	}
-	l := launchRecord{Target: req.Target, Platform: req.Platform, Package: req.Package, UDID: req.UDID}
+	l := launchRecord{Target: req.Target, Platform: req.Platform, Package: req.Package, UDID: req.UDID, Team: req.Team}
 	s.mu.Lock()
 	s.lastLaunch = l
 	id := s.launchID

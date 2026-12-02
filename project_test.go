@@ -335,7 +335,7 @@ func TestIOSPicksTheSchemeThatBuildsTheBundleID(t *testing.T) {
 	if a.Container != container || a.Scheme != "PorchlightApp" || a.Module != "Porchlight" || a.Exe != "Porchlight" || a.Generated {
 		t.Fatalf("app %+v", a)
 	}
-	if want := shellJoin("python3", "/src/ios/builder/watch.py", "--once", "-"); p.Spec.Cmd != want || p.Spec.Dir != dir {
+	if want := shellJoin("python3", "/src/ios/builder/watch.py", "--once") + ` "${LIVESWAP_IDENTITY:--}"`; p.Spec.Cmd != want || p.Spec.Dir != dir {
 		t.Fatalf("spec %+v", p.Spec)
 	}
 	for _, e := range []string{"LIVESWAP_PROJECT=" + dir, "LIVESWAP_MODULE=Porchlight", "LIVESWAP_SDK=iphonesimulator",
@@ -480,7 +480,7 @@ func TestBootstrapReason(t *testing.T) {
 	expect("has not built this app")
 	mkfile(t, filepath.Join(base, "baseline-iphonesimulator.args"), `["-project","App.xcodeproj","-scheme","Other"]`)
 	expect("another scheme or project")
-	if err := writeBaselineArgs(p); err != nil {
+	if err := writeBaselineArgs(p, ""); err != nil {
 		t.Fatal(err)
 	}
 	expect("did not finish")

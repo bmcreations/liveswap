@@ -1,11 +1,25 @@
 #!/bin/sh
-# Builds liveswap_loader.dylib for a simulator. Usage: build.sh <simulator udid> [out dir]
-# The dylib targets the simulator's arch and iOS version, and is signed ad hoc.
+# Builds liveswap_loader.dylib.
+#   build.sh <simulator udid> [out dir]: for that simulator's arch and iOS version, signed ad hoc.
+#   build.sh iphoneos [out dir]: for any physical iPhone on iOS 17 or later, unsigned. dyld loads
+#     only a library signed by the app's own team, so whoever installs it signs it (loupe does).
 set -eu
-udid=${1:?simulator udid}
+udid=${1:?simulator udid, or iphoneos}
 here=$(cd "$(dirname "$0")" && pwd)
 out=${2:-$here/.build}
 mkdir -p "$out"
+if [ "$udid" = iphoneos ]; then
+  # 17.0: the loader uses Observation.
+  target=arm64-apple-ios17.0
+  sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+  xcrun --sdk iphoneos clang -c -target "$target" -isysroot "$sdk" "$here/entry.c" -o "$out/entry.o"
+  xcrun --sdk iphoneos swiftc -emit-library -Onone -target "$target" -sdk "$sdk" \
+    -module-name LiveswapLoader -parse-as-library \
+    -Xlinker -install_name -Xlinker @rpath/liveswap_loader.dylib \
+    "$here/Liveswap.swift" "$here/Logic.swift" "$out/entry.o" -o "$out/liveswap_loader.dylib"
+  echo "$out/liveswap_loader.dylib ($target, unsigned)"
+  exit 0
+fi
 # The simulator's iOS version: 27.2 from runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2
 # or iOS-27-2-iPhone19-4. sh has no pipefail, so ver is checked, not the pipeline's status.
 ver=$(xcrun simctl list -j devices | python3 -c '

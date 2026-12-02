@@ -31,7 +31,17 @@ func (s *Server) runBuild(ctx context.Context, seq int64, env ...string) (*build
 	if !ok {
 		return &buildResult{}, errNoSpec
 	}
-	return s.execBuild(ctx, sp, s.cfg.BuildTimeout, append([]string{"LIVESWAP_SEQ=" + strconv.FormatInt(seq, 10)}, env...)...)
+	env = append([]string{"LIVESWAP_SEQ=" + strconv.FormatInt(seq, 10)}, env...)
+	// A patch for a phone is signed as the app is, or it doesn't load.
+	if p := s.currentProject(); p != nil && p.ios != nil && p.ios.sdk() == "iphoneos" {
+		l, _ := s.launchRecorded()
+		id, err := s.deviceIdentity(p, l.Team)
+		if err != nil {
+			return &buildResult{}, fmt.Errorf("signing the patch for the phone: %w", err)
+		}
+		env = append(env, "LIVESWAP_IDENTITY="+id)
+	}
+	return s.execBuild(ctx, sp, s.cfg.BuildTimeout, env...)
 }
 
 // execBuild runs sp's command with env added and reads the JSON object
@@ -279,7 +289,8 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 					"error": why + ": liveswap must build, install and relaunch the app once before it can hot-swap; apply without fallback=0 to let it"})
 				return
 			}
-			if err := writeBaselineArgs(proj); err != nil {
+			l, _ := s.launchRecorded()
+			if err := writeBaselineArgs(proj, l.Team); err != nil {
 				reply(500, map[string]any{"ok": false, "code": "bootstrapFailed", "error": "writing the baseline build's arguments: " + err.Error()})
 				return
 			}
@@ -338,6 +349,13 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		br.notice["seq"] = float64(a.seq)
 		s.publish(br.notice)
 		a.published = time.Now()
+		if l, _ := s.launchRecorded(); l.Platform == "ios-device" {
+			// A phone reads the notice from its container, not from /next.
+			if err := s.pushPatch(r.Context(), l, br.notice, r.Header); err != nil {
+				reply(502, map[string]any{"ok": false, "code": "deviceWriteFailed", "seq": a.seq, "buildMs": a.buildMs, "error": err.Error()})
+				return nil, false
+			}
+		}
 		select {
 		case a.rep = <-reports:
 			return a, true

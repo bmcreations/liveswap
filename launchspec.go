@@ -29,6 +29,7 @@ type launchSpecRequest struct {
 	Package  string `json:"package"`
 	UDID     string `json:"udid"`
 	Abi      string `json:"abi"`
+	Team     string `json:"team"` // the app's signing team, on a phone
 }
 
 // launchBuilds compiles the loader and agent once per simulator or ABI and
@@ -70,7 +71,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if why := declines(req); why != "" {
+	if why := declines(req, s.cfg.IOSDevice); why != "" {
 		// Nothing to load: loupe launches the app without liveswap. The launch record stays the
 		// last app liveswap did launch, so a fallback still relaunches that one.
 		w.Header().Set("X-Liveswap-Declined", why)
@@ -97,6 +98,28 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			"DYLD_INSERT_LIBRARIES": dylib,
 			"LIVESWAP_SERVER":       "http://" + s.cfg.Addr,
 		}})
+	case "ios-device":
+		if !deviceUDIDRe.MatchString(req.UDID) {
+			http.Error(w, "udid must be an iPhone's UDID", http.StatusBadRequest)
+			return
+		}
+		if !teamRe.MatchString(req.Team) {
+			http.Error(w, "team must be the app's 10-character signing team", http.StatusBadRequest)
+			return
+		}
+		// Unsigned: loupe signs the copy it puts in the container with the app's team.
+		out := filepath.Join(b.outDir, "iphoneos")
+		dylib, err := b.build("iphoneos", filepath.Join(out, "liveswap_loader.dylib"), "ios/loader/build.sh", "iphoneos", out)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.newLaunch()
+		s.recordLaunch(req)
+		s.warmIOS()
+		l, _ := s.launchRecorded()
+		s.startReportPump(l, s.currentLaunch())
+		writeJSON(w, http.StatusOK, deviceLaunchAnswer(dylib, s.currentLaunch()))
 	case "android":
 		if !abiRe.MatchString(req.Abi) {
 			http.Error(w, "abi must be arm64-v8a or x86_64", http.StatusBadRequest)
@@ -135,16 +158,20 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 
 // declines is why liveswap has nothing for a launch, or "". loupe injects liveswap into every
 // launch by default and treats a 204 as "not for this app": Apple's own apps run no code
-// liveswap can build. A platform liveswap has no loader for, such as a physical iPhone
-// ("ios-device"), is declined too, so a default launch there goes ahead without liveswap
-// instead of failing.
-func declines(req launchSpecRequest) string {
+// liveswap can build. A platform liveswap has no loader for is declined too, so a default launch
+// there goes ahead without liveswap instead of failing. A physical iPhone ("ios-device") is one
+// unless device (-ios-device) is on.
+func declines(req launchSpecRequest, device bool) string {
 	switch req.Platform {
 	case "ios-simulator", "android":
+	case "ios-device":
+		if !device {
+			return "liveswap on a physical iPhone is experimental; start liveswap with -ios-device to try it"
+		}
 	default:
 		return fmt.Sprintf("liveswap has no loader for platform %q", req.Platform)
 	}
-	if req.Platform == "ios-simulator" && strings.HasPrefix(req.Package, "com.apple.") {
+	if req.Platform != "android" && strings.HasPrefix(req.Package, "com.apple.") {
 		return "Apple's own app"
 	}
 	return ""
