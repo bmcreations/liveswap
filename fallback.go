@@ -1,12 +1,12 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -65,18 +65,40 @@ type launchRecord struct {
 	Target   string `json:"target"`
 	Platform string `json:"platform"`
 	Package  string `json:"package"`
+	UDID     string `json:"udid,omitempty"` // the simulator's, for an iOS launch
+}
+
+// udid is the simulator the launch ran on: the recorded UDID, or the one a sim:<udid> target names
+// (a launch.json from before the field).
+func (l launchRecord) udid() string {
+	if l.UDID != "" {
+		return l.UDID
+	}
+	if i := strings.LastIndex(l.Target, ":"); i >= 0 && udidRe.MatchString(l.Target[i+1:]) {
+		return l.Target[i+1:]
+	}
+	return ""
+}
+
+// savedLaunch is launch.json: the launch record and the launch id /launch-spec handed out for it,
+// so a restarted liveswap keeps the builders' state and the loader's flags for that process.
+type savedLaunch struct {
+	launchRecord
+	Launch string `json:"launch,omitempty"`
 }
 
 func (s *Server) recordLaunch(req launchSpecRequest) {
 	if req.Package == "" {
 		return
 	}
-	l := launchRecord{req.Target, req.Platform, req.Package}
+	l := launchRecord{Target: req.Target, Platform: req.Platform, Package: req.Package, UDID: req.UDID}
 	s.mu.Lock()
 	s.lastLaunch = l
+	id := s.launchID
 	s.mu.Unlock()
+	s.launchChanged(l)
 	if s.cfg.DataDir != "" {
-		b, _ := json.Marshal(l)
+		b, _ := json.Marshal(savedLaunch{l, id})
 		os.WriteFile(filepath.Join(s.cfg.DataDir, "launch.json"), b, 0o644)
 	}
 }
@@ -86,10 +108,48 @@ func (s *Server) loadLaunch() {
 	if err != nil {
 		return
 	}
-	var l launchRecord
+	var l savedLaunch
 	if json.Unmarshal(b, &l) == nil && l.Package != "" {
-		s.lastLaunch = l
+		s.lastLaunch = l.launchRecord
+		s.launchID = l.Launch
 	}
+}
+
+// loaderState is loader.json: what the app's loader said in its last baseline report, for the
+// launch it came from. A restarted liveswap reads it back only while that launch is still current.
+type loaderState struct {
+	Launch    string   `json:"launch"`
+	WeakCheck bool     `json:"weakCheck"`
+	Tokens    bool     `json:"tokens"`
+	UUIDs     []string `json:"uuids,omitempty"`
+}
+
+func (s *Server) saveLoaderLocked() {
+	if s.cfg.DataDir == "" {
+		return
+	}
+	b, _ := json.Marshal(loaderState{s.launchID, s.weakCheck, s.tokens, s.uuids})
+	os.WriteFile(filepath.Join(s.cfg.DataDir, "loader.json"), b, 0o644)
+}
+
+func (s *Server) loadLoader() {
+	b, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "loader.json"))
+	if err != nil {
+		return
+	}
+	var st loaderState
+	if json.Unmarshal(b, &st) != nil || st.Launch == "" || st.Launch != s.launchID {
+		return
+	}
+	s.weakCheck, s.tokens, s.uuids = st.WeakCheck, st.Tokens, st.UUIDs
+}
+
+// otherTargetMsg is the noLaunch error for an apply to a target the recorded launch wasn't on.
+// Building from that record would install the other target's build, such as a simulator app onto
+// a phone.
+func otherTargetMsg(l launchRecord, target, name string) string {
+	return fmt.Sprintf("the last launch through loupe with %q was %s on %s, not on %s; launch the app on %s through loupe "+
+		"with liveswap, then apply again (liveswap runs on iOS simulators and Android only)", name, l.Package, l.Target, target, target)
 }
 
 func (s *Server) launchRecorded() (launchRecord, bool) {
@@ -153,7 +213,13 @@ func (s *Server) waitPollSince(t time.Time, d time.Duration) {
 // stopping halfway would leave the device on the old build. On success it returns 200 and the
 // fields the answer adds; otherwise the answer's status and body.
 func (s *Server) rebuild(target string, from http.Header, why *refusedError) (int, map[string]any) {
-	m := map[string]any{"fallback": "rebuild"}
+	return s.fullBuild(target, from, why, "rebuild")
+}
+
+// fullBuild is rebuild's body; kind is what the answer's "fallback" says: "rebuild" for a refused
+// edit, "bootstrap" for an iOS app liveswap had not built yet (see bootstrap).
+func (s *Server) fullBuild(target string, from http.Header, why *refusedError, kind string) (int, map[string]any) {
+	m := map[string]any{"fallback": kind}
 	if why != nil {
 		m["refused"] = why.refused
 		m["reason"] = why.reason()
@@ -170,7 +236,14 @@ func (s *Server) rebuild(target string, from http.Header, why *refusedError) (in
 		return fail(409, "noLaunch", fmt.Sprintf("the edit needs the app rebuilt and liveswap has no launch to repeat; "+
 			"launch the app through loupe with \"with\":[%q] once, or rebuild, install and launch it by hand", s.name()), nil)
 	}
-	ctx := context.Background()
+	if l.Target != "" && target != l.Target {
+		return fail(409, "noLaunch", otherTargetMsg(l, target, s.name()), map[string]any{"launchedOn": l.Target})
+	}
+	sp, ok := s.currentSpec()
+	if !ok {
+		return fail(409, "noProject", errNoSpec.Error(), nil)
+	}
+	ctx := s.stopCtx()
 	timings := map[string]any{}
 	m["rebuild"] = timings
 
@@ -180,7 +253,7 @@ func (s *Server) rebuild(target string, from http.Header, why *refusedError) (in
 		timings["waitMs"] = w
 	}
 	t := time.Now()
-	br, err := s.execBuild(ctx, s.cfg.RebuildTimeout, "LIVESWAP_REBUILD=1")
+	br, err := s.execBuild(ctx, sp, s.cfg.RebuildTimeout, "LIVESWAP_REBUILD=1")
 	s.buildMu.Unlock()
 	timings["buildMs"] = time.Since(t).Milliseconds()
 	if err != nil {
@@ -236,8 +309,14 @@ func (s *Server) rebuild(target string, from http.Header, why *refusedError) (in
 	s.setRebuildPending(false)
 	m["ok"] = true
 	m["state"] = "reset"
-	m["note"] = "the edit needed the app rebuilt, so liveswap built, installed and relaunched it: in-memory state " +
-		"(navigation, @State and remember values, scroll positions) started over. Later edits hot-swap against this build."
+	if kind == "bootstrap" {
+		m["note"] = "liveswap had no build of this app to patch against, so this apply built it with liveswap's flags " +
+			"(ios/builder/baseline.sh), installed it and relaunched it. The build includes your edit; in-memory state " +
+			"(navigation, @State values, scroll positions) started over. Later edits hot-swap against this build."
+	} else {
+		m["note"] = "the edit needed the app rebuilt, so liveswap built, installed and relaunched it: in-memory state " +
+			"(navigation, @State and remember values, scroll positions) started over. Later edits hot-swap against this build."
+	}
 	return 200, m
 }
 

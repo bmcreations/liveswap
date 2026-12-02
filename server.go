@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -34,6 +35,9 @@ type Config struct {
 	Fallback        bool          // on a refused edit: full build, install and relaunch through loupe
 	RebuildTimeout  time.Duration // the fallback's full build
 	RelaunchTimeout time.Duration // from the fallback's launch to the new process's start report
+	// ProxySecret is handed to loupe at registration; loupe sends it as X-Loupe-Proxy-Secret on
+	// each call it passes through /api/ext/<name>/, where the caller's bearer token is removed.
+	ProxySecret string
 }
 
 // Server speaks the liveswap protocol the debug apps poll, and runs /apply.
@@ -44,6 +48,10 @@ type Server struct {
 	loupe      *loupeClient
 	launch     *launchBuilds
 	holder     *toolHolder // keeps the iOS toolchain files mapped between builds
+
+	// stop is cancelled when liveswap shuts down: builds running under it are killed.
+	stop context.Context
+	halt context.CancelFunc
 
 	applyMu sync.Mutex // one apply at a time
 	buildMu sync.Mutex // one run of the build command at a time: an apply's, or a launch's prewarm
@@ -71,6 +79,15 @@ type Server struct {
 	pending     bool                // a fallback's build replaced the baseline but its app has not reported
 	startWaiter chan map[string]any // the fallback waiting for a start report
 	pollStarted time.Time           // when the latest /next began
+
+	proj      *project // project mode: what the last /apply's project resolved to; nil before one
+	uuids     []string // the LC_UUIDs of the app's own images, from its last baseline report (iOS)
+	uuidTrust string   // a launch whose app is taken as liveswap's build though its UUIDs differ (see bootstrapIOS)
+
+	iosMu    sync.Mutex
+	iosCache map[string]*iosApp // project dir + bundle id -> the Xcode project and scheme that build it
+	thunkMu  sync.Mutex
+	thunk    string // liveswap-thunk's path, once built
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -84,6 +101,7 @@ func NewServer(cfg Config) (*Server, error) {
 		waiters:    map[int64]chan map[string]any{},
 		holder:     newToolHolder(),
 	}
+	s.stop, s.halt = context.WithCancel(context.Background())
 	for _, d := range []string{s.patchesDir, s.shotsDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -101,6 +119,7 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s.loupe = newLoupeClient(cfg.LoupeURL, cfg.Token)
+	s.loupe.secret = cfg.ProxySecret
 	src := cfg.SrcDir
 	if src == "" {
 		src = defaultSrcDir()
@@ -113,6 +132,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.cfg.RelaunchTimeout = 2 * time.Minute
 	}
 	s.loadLaunch()
+	s.loadLoader()
 	return s, nil
 }
 
@@ -138,26 +158,33 @@ func (s *Server) Handler() http.Handler {
 }
 
 // requireToken guards the routes that run the build command, publish a patch or serve
-// screenshots.
-// It takes the same header form loupe's own API does, `Authorization: Bearer
-// <token>`, and compares against the configured token (not the loupe client's
-// copy). With no configured token it rejects everything: an empty bearer must
-// not match an empty token. The app's polling routes stay open; the app sends
-// no token.
+// screenshots. A caller gets through with either credential:
+//   - `Authorization: Bearer <token>`, the form loupe's own API takes, compared against the
+//     configured token (not the loupe client's copy);
+//   - `X-Loupe-Proxy-Secret: <secret>`, which loupe adds to each call it passes through
+//     /api/ext/<name>/ after removing the caller's own credentials.
+//
+// An empty token or secret matches nothing, so with neither configured every call is refused.
+// The app's polling routes stay open; the app sends no token.
 func (s *Server) requireToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if sec := r.Header.Get("X-Loupe-Proxy-Secret"); sec != "" && s.cfg.ProxySecret != "" &&
+			subtle.ConstantTimeCompare([]byte(sec), []byte(s.cfg.ProxySecret)) == 1 {
+			next(w, r)
+			return
+		}
 		want := s.cfg.Token
-		if want == "" {
-			writeJSON(w, 401, map[string]any{"error": "liveswap has no token configured (-token, LOUPE_TOKEN or ~/Library/Caches/loupe/token), so /apply, /publish and /shots/ are disabled"})
+		if want == "" && s.cfg.ProxySecret == "" {
+			writeJSON(w, 401, map[string]any{"ok": false, "code": "unauthorized", "error": "liveswap has no token configured (-token, LOUPE_TOKEN or ~/Library/Caches/loupe/token), so /apply, /publish and /shots/ are disabled; restart it with one"})
 			return
 		}
 		got := ""
 		if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
 			got = h[7:]
 		}
-		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		if want == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSON(w, 401, map[string]any{"error": "missing or wrong token: send Authorization: Bearer <loupe token>"})
+			writeJSON(w, 401, map[string]any{"ok": false, "code": "unauthorized", "error": "missing or wrong credentials: call through loupe (/api/ext/" + s.name() + "/...), or send Authorization: Bearer <loupe token>"})
 			return
 		}
 		next(w, r)
@@ -272,6 +299,15 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		// turns the check off again.
 		s.weakCheck = rec["weakCheck"] == true
 		s.tokens = rec["tokens"] == true
+		s.uuids = nil
+		if us, ok := rec["uuids"].([]any); ok {
+			for _, u := range us {
+				if u, ok := u.(string); ok {
+					s.uuids = append(s.uuids, u)
+				}
+			}
+		}
+		s.saveLoaderLocked()
 	}
 	// A process's first report: the iOS loader's baseline, the Android runtime's attach.
 	if (ev == "baseline" || ev == "attach") && s.startWaiter != nil {
@@ -334,4 +370,25 @@ func (s *Server) nextSeq() int64 {
 	defer s.mu.Unlock()
 	s.counter++
 	return s.counter
+}
+
+// close stops what this server started: running builds (their process groups are killed), the
+// Android warm compiler of the project it resolved, and the mapped toolchain files.
+func (s *Server) close() {
+	if s.halt != nil {
+		s.halt()
+	}
+	if p := s.currentProject(); p != nil {
+		s.releaseProject(p)
+	} else if s.holder != nil {
+		s.holder.hold(nil)
+	}
+}
+
+// stopCtx is done once the server shuts down. A Server built by hand (tests) never stops.
+func (s *Server) stopCtx() context.Context {
+	if s.stop == nil {
+		return context.Background()
+	}
+	return s.stop
 }

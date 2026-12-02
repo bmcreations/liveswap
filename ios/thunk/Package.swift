@@ -1,6 +1,6 @@
 // swift-tools-version:6.0
 // liveswap-thunk turns an edited Swift source file into a liveswap patch: one @_dynamicReplacement per
-// member whose body changed since the baseline build. See docs/liveswap.md, "iOS real-source builder".
+// member whose body changed since the baseline build. See docs/notes/ios-real-source-builder.md.
 import PackageDescription
 
 let package = Package(

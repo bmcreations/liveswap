@@ -10,7 +10,7 @@
 #
 # The flags reach every target, packages included: -enable-implicit-dynamic makes each body
 # replaceable, -enable-private-imports lets a patch reach private members, and -interposable
-# keeps calls going through the replacement. docs/liveswap.md has what they cost.
+# keeps calls going through the replacement. docs/notes/ios-loader-and-flags.md has what they cost.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 if [ $# -lt 3 ]; then

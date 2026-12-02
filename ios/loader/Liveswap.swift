@@ -5,6 +5,7 @@
 import UIKit
 import SwiftUI
 import Observation
+import MachO
 
 /// Live patching for a simulator Debug build. Long-polls liveswap for patch dylibs,
 /// downloads each into Caches and `dlopen`s it. A patch carries `@_dynamicReplacement` bodies for
@@ -124,7 +125,10 @@ enum Liveswap {
             // weakCheck tells the extension this loader looks up a notice's weak names before
             // dlopen, so the builder can leave them unresolved.
             // tokens: this loader has liveswap_token_read, so a patch's view bodies can read a redraw token.
-            await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true])
+            // uuids: the LC_UUIDs of the app's own images, so the extension can tell whether this is
+            // the baseline build its patches are diffed against.
+            await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true,
+                          "uuids": liveswapBundleUUIDs()])
             // Start from the server's counter, as the Android client does:
             // /next?after=0 answers the last notice at once, which would put a
             // patch published before this launch over a freshly built app.
@@ -791,4 +795,28 @@ public func liveswap_loader_entry() {
                                            object: nil, queue: .main) { _ in
         MainActor.assumeIsolated { Liveswap.start() }
     }
+}
+
+/// The LC_UUIDs of the images this process loaded from the app's bundle: its executable, and
+/// `<name>.debug.dylib` when Xcode split the Debug build (ENABLE_DEBUG_DYLIB), plus any embedded
+/// frameworks. Uppercase, as `UUID.uuidString` prints them.
+func liveswapBundleUUIDs() -> [String] {
+    let raw = Bundle.main.bundlePath + "/"
+    let resolved = URL(fileURLWithPath: Bundle.main.bundlePath).resolvingSymlinksInPath().path + "/"
+    var out: [String] = []
+    for i in 0..<_dyld_image_count() {
+        guard let name = _dyld_get_image_name(i), let header = _dyld_get_image_header(i) else { continue }
+        let path = String(cString: name)
+        guard path.hasPrefix(raw) || path.hasPrefix(resolved) else { continue }
+        var cmd = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let lc = cmd.loadUnaligned(as: load_command.self)
+            if lc.cmd == UInt32(LC_UUID) {
+                out.append(UUID(uuid: cmd.loadUnaligned(as: uuid_command.self).uuid).uuidString)
+                break
+            }
+            cmd = cmd.advanced(by: Int(lc.cmdsize))
+        }
+    }
+    return out
 }

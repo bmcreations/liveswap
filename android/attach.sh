@@ -37,7 +37,7 @@ fi
 cache=/data/data/$pkg/code_cache
 adb push "$so" "$dex" /data/local/tmp/ >/dev/null
 # rm -f first: a cp over the .so the app already loaded rewrites the mapped library, and the
-# next attach crashed the app (docs/liveswap.md).
+# next attach crashed the app (docs/notes/android-attach.md).
 adb shell "run-as $pkg rm -f $cache/libliveswap.so $cache/liveswap_runtime.dex"
 adb shell "run-as $pkg cp /data/local/tmp/libliveswap.so /data/local/tmp/liveswap_runtime.dex $cache/"
 adb shell "cmd activity attach-agent $pkg '$cache/libliveswap.so=runtime=$cache/liveswap_runtime.dex,server=$server'"

@@ -2,19 +2,27 @@
 // running debug app, waits for the app to redraw, and returns a screenshot and
 // the UI tree. It serves the liveswap protocol the debug apps already poll
 // (/next, /seq, /patches/, /report, no token) and reaches loupe only over HTTP.
-// /publish, /apply and /shots/ need loupe's token.
+// /publish, /apply and /shots/ need loupe's token, or the proxy secret liveswap
+// registers and loupe sends on the calls it passes through /api/ext/<name>/.
 //
 // It imports nothing from loupe's internal packages.
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -23,8 +31,9 @@ func main() {
 	flag.StringVar(&c.Addr, "addr", "127.0.0.1:18492", "listen address; loopback only (see loupe's docs/extensions.md, Security model); the app polls this")
 	flag.StringVar(&c.LoupeURL, "loupe", "https://localhost:18456", "loupe base URL")
 	flag.StringVar(&c.Token, "token", "", "loupe token (default LOUPE_TOKEN, then ~/Library/Caches/loupe/token)")
-	flag.StringVar(&c.BuildCmd, "build-cmd", "", "shell command that builds a patch (required); see docs/liveswap.md")
-	flag.StringVar(&c.BuildDir, "build-dir", ".", "working directory of the build command (the app repo)")
+	flag.StringVar(&c.BuildCmd, "build-cmd", "", "shell command that builds a patch, run for every apply; /apply's project (?project= or X-Loupe-Cwd) is then ignored. "+
+		"Default: none, and each /apply names the app's project directory, from which liveswap picks the iOS or Android builder")
+	flag.StringVar(&c.BuildDir, "build-dir", ".", "working directory of -build-cmd (the app repo)")
 	flag.StringVar(&c.DataDir, "data-dir", "", "where patches and screenshots live (default ~/Library/Caches/loupe/liveswap)")
 	flag.StringVar(&c.SrcDir, "src", "", "directory holding ios/ and android/ (default: the source dir this binary was built from)")
 	flag.DurationVar(&c.BuildTimeout, "build-timeout", 180*time.Second, "build timeout")
@@ -39,10 +48,6 @@ func main() {
 	flag.DurationVar(&c.RelaunchTimeout, "relaunch-timeout", 2*time.Minute, "how long the fallback waits for the relaunched app's first report")
 	flag.Parse()
 
-	if c.BuildCmd == "" {
-		fmt.Fprintln(os.Stderr, "liveswap: -build-cmd is required")
-		os.Exit(2)
-	}
 	if c.DataDir == "" {
 		home, _ := os.UserHomeDir()
 		c.DataDir = filepath.Join(home, "Library", "Caches", "loupe", "liveswap")
@@ -59,12 +64,93 @@ func main() {
 	if c.Token == "" {
 		log.Printf("liveswap: no loupe token loaded; /apply, /publish and /shots/ will reject every request")
 	}
+	secret, err := newProxySecret()
+	if err != nil {
+		log.Fatal(err)
+	}
+	c.ProxySecret = secret
+	// Listen before registering: loupe may send /launch-spec as soon as it knows the address.
+	ln, err := net.Listen("tcp", c.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c.Addr = ln.Addr().String()
 	s, err := NewServer(c)
 	if err != nil {
 		log.Fatal(err)
 	}
 	go s.holdToolchain()
-	go newLoupeClient(c.LoupeURL, c.Token).keepRegistered(c.Addr, c.Name, log.Printf)
-	log.Printf("liveswap: %s listening on %s, seq %d, loupe %s, data %s, rebuild fallback %v", c.Name, c.Addr, s.currentSeq(), c.LoupeURL, c.DataDir, c.Fallback)
-	log.Fatal(http.ListenAndServe(c.Addr, s.Handler()))
+	mode := "project mode: each /apply names the app's project"
+	if c.BuildCmd != "" {
+		mode = "build command: " + c.BuildCmd
+	}
+	log.Printf("liveswap: %s listening on %s, seq %d, loupe %s, data %s, %s, rebuild fallback %v", c.Name, c.Addr, s.currentSeq(), c.LoupeURL, c.DataDir, mode, c.Fallback)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		// loupe sends SIGKILL 10 s after SIGTERM; leave on our own terms before that.
+		time.AfterFunc(9*time.Second, func() {
+			log.Printf("liveswap: shutdown is taking too long; exiting")
+			os.Exit(1)
+		})
+	}()
+	if err := serve(ctx, s, ln, log.Printf); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("liveswap: stopped")
+}
+
+// newProxySecret is a fresh secret for this process: 32 random bytes, base64url without padding,
+// which matches loupe's [A-Za-z0-9_-]{32,128}.
+func newProxySecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("liveswap: making the proxy secret: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// serve registers with loupe, serves on ln until ctx is done, then shuts down: it stops renewing
+// the registration, removes it from loupe, kills running builds and what they left running for
+// the project, and closes the server. A loupe that is down at start is logged and retried; liveswap
+// serves anyway, so an app already polling keeps working.
+func serve(ctx context.Context, s *Server, ln net.Listener, logf func(string, ...any)) error {
+	addr := ln.Addr().String()
+	if err := s.loupe.register(addr, s.name()); err != nil {
+		logf("liveswap: registering with loupe: %v; serving anyway and retrying every %s", err, registerEvery)
+	} else {
+		logf("liveswap: registered with loupe as %s", s.name())
+	}
+	regCtx, stopReg := context.WithCancel(context.Background())
+	regDone := make(chan struct{})
+	go func() {
+		defer close(regDone)
+		s.loupe.keepRegistered(regCtx, addr, s.name(), logf)
+	}()
+	srv := &http.Server{Handler: s.Handler()}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+
+	var err error
+	select {
+	case err = <-served:
+	case <-ctx.Done():
+	}
+	stopReg()
+	<-regDone
+	if derr := s.loupe.deregister(s.name()); derr != nil {
+		logf("liveswap: deregistering from loupe: %v", derr)
+	}
+	s.close()
+	sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if srv.Shutdown(sctx) != nil {
+		srv.Close() // an app's /next long poll holds its connection open
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	return err
 }

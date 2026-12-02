@@ -27,20 +27,26 @@ type buildResult struct {
 // runBuild spawns the project's build command and reads the notice from the
 // last line of its stdout.
 func (s *Server) runBuild(ctx context.Context, seq int64, env ...string) (*buildResult, error) {
-	return s.execBuild(ctx, s.cfg.BuildTimeout, append([]string{"LIVESWAP_SEQ=" + strconv.FormatInt(seq, 10)}, env...)...)
+	sp, ok := s.currentSpec()
+	if !ok {
+		return &buildResult{}, errNoSpec
+	}
+	return s.execBuild(ctx, sp, s.cfg.BuildTimeout, append([]string{"LIVESWAP_SEQ=" + strconv.FormatInt(seq, 10)}, env...)...)
 }
 
-// execBuild runs the build command with env added and reads the JSON object
+// execBuild runs sp's command with env added and reads the JSON object
 // on the last line of its stdout. A build that refuses the edit (RefusedExit and a
 // "refused" list) returns a *refusedError. The caller holds buildMu.
-func (s *Server) execBuild(ctx context.Context, timeout time.Duration, env ...string) (*buildResult, error) {
+func (s *Server) execBuild(ctx context.Context, sp buildSpec, timeout time.Duration, env ...string) (*buildResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", s.cfg.BuildCmd)
-	cmd.Dir = s.cfg.BuildDir
+	// Stopping liveswap kills the build's process group, as a timeout does.
+	defer context.AfterFunc(s.stopCtx(), cancel)()
+	cmd := exec.CommandContext(ctx, "sh", "-c", sp.Cmd)
+	cmd.Dir = sp.Dir
 	// LIVESWAP_APPLIED is the last seq the app confirmed: a builder keeps what later builds changed
 	// in its next patch, since the app may never have loaded them.
-	cmd.Env = append(append(os.Environ(), env...), "LIVESWAP_PATCHES="+s.patchesDir,
+	cmd.Env = append(append(append(os.Environ(), sp.Env...), env...), "LIVESWAP_PATCHES="+s.patchesDir,
 		"LIVESWAP_APPLIED="+strconv.FormatInt(s.appliedSeq(), 10))
 	if id := s.currentLaunch(); id != "" {
 		cmd.Env = append(cmd.Env, "LIVESWAP_LAUNCH="+id)
@@ -117,9 +123,13 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// Every answer goes through reply, so each apply, failed or not, leaves one row in
 	// applies.jsonl with where its time went.
 	var prewarmWaitMs int64
+	var proj *project // project mode: what the apply's project resolved to
 	reply := func(code int, m map[string]any) {
 		if _, ok := m["totalMs"]; !ok {
 			m["totalMs"] = time.Since(start).Milliseconds()
+		}
+		if _, ok := m["project"]; !ok && proj != nil {
+			m["project"] = proj.answer()
 		}
 		if prewarmWaitMs > 0 {
 			m["prewarmWaitMs"] = prewarmWaitMs
@@ -131,6 +141,15 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// The fallback: an edit the builder refuses (a new stored property, a changed class
 	// initializer) is built in full, installed and relaunched instead of answering 422.
 	fallback := s.cfg.Fallback && r.URL.Query().Get("fallback") != "0"
+	// Without -build-cmd the apply names the project, and the launch record says which app in it.
+	if s.cfg.BuildCmd == "" {
+		p, rerr := s.useProject(r)
+		if rerr != nil {
+			reply(rerr.status, rerr.answer())
+			return
+		}
+		proj = p
+	}
 	if s.rebuildPending() {
 		// The last fallback's build is the builder's baseline, but its app never reported: a patch
 		// diffed against it may not match what the device runs.
@@ -249,6 +268,37 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	if s.rebuildPending() {
 		rebuild(s.nextSeq(), 0, nil)
 		return
+	}
+	// An iOS app liveswap hasn't built (or not this build of it) has nothing to diff a patch
+	// against: the bootstrap builds it with liveswap's flags, edit included, installs it and
+	// relaunches it, as the fallback does.
+	if proj != nil && proj.ios != nil {
+		if why := s.bootstrapReason(proj); why != "" {
+			if !fallback {
+				reply(409, map[string]any{"ok": false, "code": "needsBootstrap", "reason": why,
+					"error": why + ": liveswap must build, install and relaunch the app once before it can hot-swap; apply without fallback=0 to let it"})
+				return
+			}
+			if err := writeBaselineArgs(proj); err != nil {
+				reply(500, map[string]any{"ok": false, "code": "bootstrapFailed", "error": "writing the baseline build's arguments: " + err.Error()})
+				return
+			}
+			seq, sent := s.nextSeq(), time.Now()
+			code, m := s.fullBuild(target, r.Header, nil, "bootstrap")
+			m["target"], m["seq"], m["reason"] = target, seq, why
+			if code != 200 {
+				reply(code, m)
+				return
+			}
+			if again := s.bootstrapReason(proj); again != "" {
+				// Not expected: the relaunched app should be the build just installed. Trust it for
+				// this launch rather than bootstrap on every apply.
+				m["warning"] = "after the bootstrap, " + again + "; liveswap takes the running app as its build until the next launch"
+				s.trustLaunch()
+			}
+			finish(m, seq, sent)
+			return
+		}
 	}
 
 	// attempt builds a patch, publishes it and waits for the app's report. When it returns
