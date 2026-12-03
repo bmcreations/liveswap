@@ -127,7 +127,7 @@ func (s *Server) useProject(r *http.Request) (*project, *resolveError) {
 	case "ios-simulator", "ios-device":
 		p, rerr = s.resolveIOS(dir, l)
 	default:
-		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the last launch was on %q; liveswap builds for an iOS simulator or Android", l.Platform), nil}
+		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the last launch was on %q; liveswap builds for an iOS simulator, a physical iPhone or Android", l.Platform), nil}
 	}
 	if rerr != nil {
 		if rerr.extra == nil {
