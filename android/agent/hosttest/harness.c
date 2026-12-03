@@ -197,7 +197,7 @@ static const struct fmethod { const char *cls, *name, *sig; int is_static; } fme
     { "java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;", 1 },
     { "dalvik/system/InMemoryDexClassLoader", "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V", 0 },
     { "java/lang/ClassLoader", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", 0 },
-    { "dev/bmcreations/liveswap/Liveswap", "start", "(Landroid/content/Context;Ljava/lang/String;)Z", 1 },
+    { "dev/bmcreations/liveswap/Liveswap", "start", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z", 1 },
 };
 // What the runtime path did, for the checks.
 static struct {
@@ -209,7 +209,7 @@ static struct {
     JNINativeMethod native;    // the method it registered
     char native_on[96];        // the class it registered it on
     int starts;                // Liveswap.start calls
-    char start_context[32], start_server[96];
+    char start_context[32], start_server[96], start_target[96];
     int elems_live, bad_release; // GetByteArrayElements buffers not released; releases not JNI_ABORT
 } rt;
 
@@ -325,12 +325,14 @@ static jboolean JNICALL f_call_static_boolean(JNIEnv *e, jclass k, jmethodID m, 
     if (throws_here(fm->name)) return JNI_FALSE;
     va_list ap;
     va_start(ap, m);
-    jobject context = va_arg(ap, jobject), server = va_arg(ap, jobject);
+    jobject context = va_arg(ap, jobject), server = va_arg(ap, jobject), target = va_arg(ap, jobject);
     va_end(ap);
     rt.starts++;
     snprintf(rt.start_context, sizeof rt.start_context, "%s", what_of(context));
     const char *s = what_of(server);
     snprintf(rt.start_server, sizeof rt.start_server, "%s", strncmp(s, "str:", 4) == 0 ? s + 4 : s);
+    const char *t = what_of(target);
+    snprintf(rt.start_target, sizeof rt.start_target, "%s", strncmp(t, "str:", 4) == 0 ? t + 4 : t);
     return cfg.start_result;
 }
 static jstring JNICALL f_new_string(JNIEnv *e, const char *s) {
@@ -535,6 +537,7 @@ static void reset(void) {
 }
 
 static const char *const server = "http://10.0.2.2:18493";
+static const char *const target = "emulator-5554";
 
 int main(void) {
     snprintf(dex, sizeof dex, "/tmp/liveswap-agent-hosttest-XXXXXX");
@@ -672,7 +675,7 @@ int main(void) {
 
     // Runtime mode: load the runtime dex into the app and start it.
     char runtime_opts[160];
-    snprintf(runtime_opts, sizeof runtime_opts, "runtime=%%s,server=%s", server);
+    snprintf(runtime_opts, sizeof runtime_opts, "runtime=%%s,server=%s,target=%s", server, target);
 
     reset();
     cfg.start_result = JNI_TRUE;
@@ -689,6 +692,7 @@ int main(void) {
     CHECK(rt.starts == 1, "Liveswap.start ran %d times", rt.starts);
     CHECK(strcmp(rt.start_context, "app") == 0, "Liveswap.start got context %s", rt.start_context);
     CHECK(strcmp(rt.start_server, server) == 0, "Liveswap.start got server %s", rt.start_server);
+    CHECK(strcmp(rt.start_target, target) == 0, "Liveswap.start got target %s", rt.start_target);
     CHECK(runtime_jvmti == &ti, "the runtime's jvmtiEnv is not the attach's");
     CHECK(redefines == 0, "RedefineClasses ran");
     logged("runtime started");
@@ -760,6 +764,15 @@ int main(void) {
     CHECK(rt.starts == 1, "Liveswap.start ran %d times", rt.starts);
     CHECK(runtime_jvmti == NULL, "kept a jvmtiEnv");
     logged("Liveswap.start returned false");
+
+    // attach.sh and older loupe launches pass no target: start gets "", and the server treats
+    // the app as it did before the option.
+    reset();
+    cfg.start_result = JNI_TRUE;
+    want_kept = 1;
+    attach("runtime starts without target=", "runtime=%s,server=http://10.0.2.2:18493");
+    CHECK(rt.starts == 1, "Liveswap.start ran %d times", rt.starts);
+    CHECK(strcmp(rt.start_target, "") == 0, "Liveswap.start got target %s, want empty", rt.start_target);
 
     reset();
     cfg.no_app = 1;

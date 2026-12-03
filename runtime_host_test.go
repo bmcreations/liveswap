@@ -52,12 +52,17 @@ func buildHostPoll(t *testing.T) (java, classes string) {
 }
 
 // startHostPoll runs HostPoll against base until it has sent requests GETs to
-// /next. wait returns its output once it exits.
-func startHostPoll(t *testing.T, java, classes, base string, requests int) (wait func() string) {
+// /next, as the app launched on target ("" for none). wait returns its output
+// once it exits.
+func startHostPoll(t *testing.T, java, classes, base string, requests int, target string) (wait func() string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, java, "-cp", classes, "dev.bmcreations.liveswap.HostPoll", base, fmt.Sprint(requests), "10")
+	args := []string{"-cp", classes, "dev.bmcreations.liveswap.HostPoll", base, fmt.Sprint(requests), "10"}
+	if target != "" {
+		args = append(args, target)
+	}
+	cmd := exec.CommandContext(ctx, java, args...)
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -92,7 +97,7 @@ func TestRuntimePollsTheRealServer(t *testing.T) {
 	old := g.s.nextSeq()
 	g.s.publish(map[string]any{"seq": float64(old), "classes": []any{map[string]any{"name": "Old", "file": "old.dex"}}})
 
-	wait := startHostPoll(t, java, classes, g.ts.URL, 1)
+	wait := startHostPoll(t, java, classes, g.ts.URL, 1, "")
 	for i := 0; i < 1000 && !g.s.polling(); i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -137,43 +142,12 @@ type step struct {
 	check func(body string) error
 }
 
-// The poll loop retries a failed /seq, re-reads /seq after a 204, skips a
-// reply it cannot use, and polls from 0 when the counter went back, which is
-// a restarted server.
-func TestRuntimePollerRecovers(t *testing.T) {
-	java, classes := buildHostPoll(t)
-	report := func(seq string) func(string) error {
-		return func(b string) error {
-			if !strings.Contains(b, `"seq":`+seq+",") || !strings.Contains(b, `"event":"patch"`) {
-				return fmt.Errorf("report %s is not for seq %s", b, seq)
-			}
-			return nil
-		}
-	}
-	steps := []step{
-		{req: "GET /seq", code: 500, body: "down"},
-		// A seq too big for a long: Long.parseLong throws, which is no IOException.
-		{req: "GET /seq", code: 200, body: `{"seq":99999999999999999999}`},
-		{req: "GET /seq", code: 200, body: `{"seq":10}`},
-		{req: "GET /next?after=10", code: 204},
-		{req: "GET /seq", code: 200, body: `{"seq":10}`},
-		{req: "GET /next?after=10", code: 200, body: `not json`},
-		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":99999999999999999999}`},
-		// A chunked reply, which an HTTP/1.0 request must not get.
-		{req: "GET /next?after=10", raw: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"seq\":11}\r\n0\r\n\r\n"},
-		// Not newer than the runtime's seq.
-		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":10}`},
-		// A nested "seq" before the top-level one, and a body that ends at EOF with no Content-Length.
-		{req: "GET /next?after=10", raw: "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + `{"classes":[{"file":"a.dex","name":"A","seq":999}],"seq":11}`},
-		{req: "POST /report", code: 204, check: report("11")},
-		{req: "GET /next?after=11", code: 204},
-		{req: "GET /seq", code: 200, body: `{"seq":3}`},
-		{req: "GET /next?after=0", code: 200, body: `{"classes":[],"seq":3}`},
-		{req: "POST /report", code: 204, check: report("3")},
-	}
+// runScript runs HostPoll, as the app launched on target, against a server that
+// expects steps in order and answers 599 to anything else. It returns the
+// requests it got, the problems it saw and HostPoll's output.
+func runScript(t *testing.T, java, classes string, steps []step, target string) (got, problems []string, out string) {
+	t.Helper()
 	var mu sync.Mutex
-	var got []string
-	var problems []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := new(bytes.Buffer)
 		body.ReadFrom(r.Body)
@@ -219,7 +193,47 @@ func TestRuntimePollerRecovers(t *testing.T) {
 			nexts++
 		}
 	}
-	out := startHostPoll(t, java, classes, ts.URL, nexts)()
+	out = startHostPoll(t, java, classes, ts.URL, nexts, target)()
+	mu.Lock()
+	defer mu.Unlock()
+	return got, problems, out
+}
+
+// The poll loop retries a failed /seq, re-reads /seq after a 204, skips a
+// reply it cannot use, and polls from 0 when the counter went back, which is
+// a restarted server.
+func TestRuntimePollerRecovers(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	report := func(seq string) func(string) error {
+		return func(b string) error {
+			if !strings.Contains(b, `"seq":`+seq+",") || !strings.Contains(b, `"event":"patch"`) {
+				return fmt.Errorf("report %s is not for seq %s", b, seq)
+			}
+			return nil
+		}
+	}
+	steps := []step{
+		{req: "GET /seq", code: 500, body: "down"},
+		// A seq too big for a long: Long.parseLong throws, which is no IOException.
+		{req: "GET /seq", code: 200, body: `{"seq":99999999999999999999}`},
+		{req: "GET /seq", code: 200, body: `{"seq":10}`},
+		{req: "GET /next?after=10", code: 204},
+		{req: "GET /seq", code: 200, body: `{"seq":10}`},
+		{req: "GET /next?after=10", code: 200, body: `not json`},
+		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":99999999999999999999}`},
+		// A chunked reply, which an HTTP/1.0 request must not get.
+		{req: "GET /next?after=10", raw: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"seq\":11}\r\n0\r\n\r\n"},
+		// Not newer than the runtime's seq.
+		{req: "GET /next?after=10", code: 200, body: `{"classes":[],"seq":10}`},
+		// A nested "seq" before the top-level one, and a body that ends at EOF with no Content-Length.
+		{req: "GET /next?after=10", raw: "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + `{"classes":[{"file":"a.dex","name":"A","seq":999}],"seq":11}`},
+		{req: "POST /report", code: 204, check: report("11")},
+		{req: "GET /next?after=11", code: 204},
+		{req: "GET /seq", code: 200, body: `{"seq":3}`},
+		{req: "GET /next?after=0", code: 200, body: `{"classes":[],"seq":3}`},
+		{req: "POST /report", code: 204, check: report("3")},
+	}
+	got, problems, out := runScript(t, java, classes, steps, "")
 	var want []string
 	for _, s := range steps {
 		want = append(want, s.req)
@@ -246,6 +260,37 @@ func TestRuntimePollerRecovers(t *testing.T) {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q", w)
 		}
+	}
+}
+
+// An app launched with a target sends it, URL-encoded, on /next and in its
+// reports, so the server can turn away an app attached on another device.
+func TestRuntimeSendsItsTarget(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	const target = "avd:Pixel_7a_API_36"
+	steps := []step{
+		{req: "GET /seq", code: 200, body: `{"seq":10}`},
+		{req: "GET /next?after=10&target=avd%3APixel_7a_API_36", code: 200, body: `{"classes":[],"seq":11}`},
+		{req: "POST /report", code: 204, check: func(b string) error {
+			if !strings.Contains(b, `"target":"`+target+`"`) {
+				return fmt.Errorf("report %s lacks target %s", b, target)
+			}
+			return nil
+		}},
+	}
+	got, problems, out := runScript(t, java, classes, steps, target)
+	var want []string
+	for _, s := range steps {
+		want = append(want, s.req)
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if a := applied(out); strings.Join(a, ",") != "11" {
+		t.Errorf("applied %v, want [11]", a)
 	}
 }
 

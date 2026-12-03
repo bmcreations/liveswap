@@ -5,11 +5,13 @@
 // ART calls Agent_OnAttach inside the app process, on its main thread. The agent has no
 // app-named JNI symbols, and runs in one of two modes, picked by its options (comma separated):
 //
-//   runtime=<path>,server=<url>
+//   runtime=<path>,server=<url>[,target=<id>]
 //       Load the liveswap runtime dex at <path> (readable by the app) into the app, in a class
 //       loader whose parent is the app's own, register the native Liveswap.redefine on it, and
-//       call Liveswap.start(application, <url>). The runtime polls <url> on its own thread and
-//       redefines each patch through this agent's jvmtiEnv, which the agent keeps for it.
+//       call Liveswap.start(application, <url>, <id>). The runtime polls <url> on its own thread
+//       and redefines each patch through this agent's jvmtiEnv, which the agent keeps for it. <id>
+//       is the loupe target the app was launched on; the runtime sends it to the server, which
+//       turns away an app attached on another device than the last launch's.
 //   class=<JNI signature>,dex=<path>
 //       Redefine the one loaded class <signature> (e.g. Lcom/example/Foo;) from the dex at
 //       <path>, log the jvmtiError and keep nothing. The proof from step 1.
@@ -62,7 +64,7 @@ static int parse_options(const char *options, struct option *opts, size_t nopts)
                 o->val[vlen] = 0;
             }
         } else if (len > 0) {
-            LOGE("unknown option \"%.*s\"; the options are runtime=<dex path>,server=<url> or "
+            LOGE("unknown option \"%.*s\"; the options are runtime=<dex path>,server=<url>[,target=<id>] or "
                  "class=<JNI signature>,dex=<path>", (int)klen, p);
         }
         p = end ? end + 1 : NULL;
@@ -212,7 +214,8 @@ static int threw(JNIEnv *env, const char *step) {
 
 // start_runtime loads the runtime dex into the app and starts it. It returns 1 when the runtime
 // started and keeps jvmti, 0 when it didn't, after logging why.
-static int start_runtime(JNIEnv *env, jvmtiEnv *jvmti, const char *runtime, const char *server) {
+static int start_runtime(JNIEnv *env, jvmtiEnv *jvmti, const char *runtime, const char *server,
+                         const char *target) {
     long len = 0;
     unsigned char *buf = read_file(runtime, &len);
     if (!buf) return 0;
@@ -221,7 +224,7 @@ static int start_runtime(JNIEnv *env, jvmtiEnv *jvmti, const char *runtime, cons
     jclass at = NULL, context = NULL, byte_buffer = NULL, dex_loader = NULL, class_loader = NULL, liveswap = NULL;
     jobject app = NULL, app_loader = NULL, buffer = NULL, loader = NULL;
     jbyteArray bytes = NULL;
-    jstring name = NULL, url = NULL;
+    jstring name = NULL, url = NULL, tgt = NULL;
     jmethodID m;
 
     // ActivityThread.currentApplication() is the app's Application by the time an activity can
@@ -278,14 +281,17 @@ static int start_runtime(JNIEnv *env, jvmtiEnv *jvmti, const char *runtime, cons
         threw(env, "RegisterNatives");
         goto out;
     }
-    m = (*env)->GetStaticMethodID(env, liveswap, "start", "(Landroid/content/Context;Ljava/lang/String;)Z");
+    m = (*env)->GetStaticMethodID(env, liveswap, "start",
+                                  "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z");
     if (threw(env, "GetStaticMethodID(Liveswap.start)")) goto out;
     url = (*env)->NewStringUTF(env, server);
     if (threw(env, "NewStringUTF") || !url) goto out;
+    tgt = (*env)->NewStringUTF(env, target);
+    if (threw(env, "NewStringUTF") || !tgt) goto out;
 
     // Set before the call: start's poll thread may redefine before start returns.
     runtime_jvmti = jvmti;
-    jboolean ok = (*env)->CallStaticBooleanMethod(env, liveswap, m, app, url);
+    jboolean ok = (*env)->CallStaticBooleanMethod(env, liveswap, m, app, url, tgt);
     if (threw(env, "Liveswap.start()")) {
         runtime_jvmti = NULL;
     } else if (!ok) {
@@ -293,12 +299,13 @@ static int start_runtime(JNIEnv *env, jvmtiEnv *jvmti, const char *runtime, cons
         LOGI("Liveswap.start returned false: a runtime already polls in pid %d; this attach does nothing", getpid());
     } else {
         started = 1;
-        LOGI("runtime started: pid=%d server=%s dex=%s bytes=%ld", getpid(), server, runtime, len);
+        LOGI("runtime started: pid=%d server=%s target=%s dex=%s bytes=%ld", getpid(), server, target, runtime, len);
     }
 
 out:
     free(buf);
     (*env)->DeleteLocalRef(env, url);
+    (*env)->DeleteLocalRef(env, tgt);
     (*env)->DeleteLocalRef(env, name);
     (*env)->DeleteLocalRef(env, liveswap);
     (*env)->DeleteLocalRef(env, class_loader);
@@ -317,10 +324,11 @@ out:
 // run_attach does one attach's work and returns 1 when a started runtime keeps jvmti. Each failure
 // is logged and ends it.
 static int run_attach(JavaVM *vm, jvmtiEnv *jvmti, const char *options) {
-    char sig[512], dexpath[512], runtime[512], server[512];
+    char sig[512], dexpath[512], runtime[512], server[512], target[512];
     struct option opts[] = {
         { "class", sig, sizeof sig }, { "dex", dexpath, sizeof dexpath },
         { "runtime", runtime, sizeof runtime }, { "server", server, sizeof server },
+        { "target", target, sizeof target },
     };
     if (parse_options(options, opts, sizeof opts / sizeof opts[0]) != 0) {
         LOGE("nothing to do");
@@ -360,7 +368,7 @@ static int run_attach(JavaVM *vm, jvmtiEnv *jvmti, const char *options) {
     jint r = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
     if (r != JNI_OK || !env) { LOGE("GetEnv(jni)=%d", r); return 0; }
 
-    if (runtime_mode) return start_runtime(env, jvmti, runtime, server);
+    if (runtime_mode) return start_runtime(env, jvmti, runtime, server, target);
 
     jclass k = find_loaded(jvmti, env, sig);
     if (!k) return 0;

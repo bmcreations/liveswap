@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +80,45 @@ func TestBuildsSeeTheLaunchID(t *testing.T) {
 	s.newLaunch()
 	if got := launch(); got == first {
 		t.Errorf("LIVESWAP_LAUNCH stayed %q across a new launch", got)
+	}
+}
+
+// The Android agent's options carry the launch's target, which the runtime sends back on /next
+// and in reports, unless loupe's check on option values would refuse it and with it the launch.
+func TestLaunchSpecPassesTheTargetToTheAgent(t *testing.T) {
+	for _, tc := range []struct{ target, want string }{
+		{"SM02G4061915766", "SM02G4061915766"},
+		{"avd:Pixel_7a_API_36", "avd:Pixel_7a_API_36"},
+		{"has space", ""},
+		{"", ""},
+	} {
+		b := newLaunchBuilds(t.TempDir(), t.TempDir())
+		so, dex := filepath.Join(t.TempDir(), "libliveswap.so"), filepath.Join(t.TempDir(), "liveswap_runtime.dex")
+		for _, p := range []string{so, dex} {
+			if err := os.WriteFile(p, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.done["agent/arm64-v8a"], b.done["runtime"] = so, dex
+		s := &Server{cfg: Config{Addr: "127.0.0.1:1"}, launch: b}
+		body := fmt.Sprintf(`{"target":%q,"platform":"android","package":"com.x","abi":"arm64-v8a"}`, tc.target)
+		w := httptest.NewRecorder()
+		s.handleLaunchSpec(w, httptest.NewRequest("POST", "/launch-spec", strings.NewReader(body)))
+		s.waitPrewarm()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: got %d %q", body, w.Code, w.Body.String())
+		}
+		var got struct {
+			Agent struct{ Options map[string]string }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Agent.Options["target"] != tc.want {
+			t.Errorf("%s: options %v, want target %q", body, got.Agent.Options, tc.want)
+		}
+		if _, ok := got.Agent.Options["target"]; ok != (tc.want != "") {
+			t.Errorf("%s: options %v carry target=%v, want %v", body, got.Agent.Options, ok, tc.want != "")
+		}
 	}
 }
