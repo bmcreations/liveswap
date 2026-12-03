@@ -97,6 +97,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"env": map[string]string{
 			"DYLD_INSERT_LIBRARIES": dylib,
 			"LIVESWAP_SERVER":       "http://" + s.cfg.Addr,
+			"LIVESWAP_LAUNCH":       s.currentLaunch(),
 		}})
 	case "ios-device":
 		if !deviceUDIDRe.MatchString(req.UDID) {

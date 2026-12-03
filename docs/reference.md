@@ -9,9 +9,9 @@ how one apply moves through them, [limits.md](limits.md) lists what hasn't run, 
 | Route | Token | Used for |
 | --- | --- | --- |
 | `GET /seq` | no | The app reads the sequence number before its first `/next` poll |
-| `GET /next` | no | The app's long poll; answers each patch's notice |
+| `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH` |
 | `GET /patches/<name>` | no | The app downloads the patch files; also lists the directory |
-| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android) |
+| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch` |
 | `GET /healthz` | no | Health check; returns only `ok` and `polling` |
 | `POST /launch-spec` | no | Loupe asks how to launch an app that names the extension in `"with"` |
 | `POST /apply` | yes | Build a patch, publish it and answer with the settled screen; see [below](#post-applytargetloupe-target-id) |
@@ -152,7 +152,7 @@ the answer:
 
 | Target | The extension answers | Loupe |
 | --- | --- | --- |
-| iOS simulator | `env`: `DYLD_INSERT_LIBRARIES`, the loader built for that simulator, and `LIVESWAP_SERVER`, the listen address | Launches with them as `SIMCTL_CHILD_*`, the loader joined with the camera shim when one is staged. A running app is relaunched |
+| iOS simulator | `env`: `DYLD_INSERT_LIBRARIES`, the loader built for that simulator, `LIVESWAP_SERVER`, the listen address, and `LIVESWAP_LAUNCH` | Launches with them as `SIMCTL_CHILD_*`, the loader joined with the camera shim when one is staged. A running app is relaunched |
 | Android | The agent `.so` for the device's ABI, the runtime dex, options `runtime=@dex,server=local://liveswap`, and `reverse: liveswap` | Runs `adb reverse localabstract:liveswap tcp:<port>` on every launch, then attaches the agent once the app is up, unless its `.so` is already in the process's maps |
 
 On Android the runtime reaches the extension over that abstract socket with `LocalSocket`, so the
@@ -270,6 +270,13 @@ not stop a process running as the same user, which can read the token file or th
 directly. `/patches/` lists its directory too and stays open because the app has no token.
 
 `/seq`, `/next`, `/patches/` and `/report` take no token: the app polls them and sends none.
+
+Only the app from the last launch gets patches. A `/next` poll or `/report` that sends a `launch`
+other than the current one is from an app left running from an earlier launch, such as one still
+open on a simulator after a launch on a phone: the poll is held for its 30 s and answers 204, and
+the report goes to the report log marked `ignored` without answering any apply. An app that sends
+no `launch` (an older loader, one started by hand, Android) is turned away only while the last
+launch is on a physical iPhone, which never polls over HTTP.
 `/healthz` takes none either because it is a health check; it returns only `ok` and `polling`.
 `POST /launch-spec` takes none because loupe calls it without credentials. It builds the loader or
 agent for the target it names, at most once per key, and answers file paths, so any local process

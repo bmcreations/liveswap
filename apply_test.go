@@ -787,3 +787,69 @@ func TestBuildsSeeTheLastAppliedSeq(t *testing.T) {
 		t.Fatalf("builds saw (seq applied):\n%swant:\n%s", got, want)
 	}
 }
+
+// An app still polling from an earlier launch, here one left running on a simulator, must not take
+// the current launch's patch or answer its apply with its own report.
+func TestAnotherLaunchNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
+	g := newRig(t, "true")
+	g.s.mu.Lock()
+	g.s.launchID = "new"
+	g.s.mu.Unlock()
+	seq := g.s.nextSeq()
+	if code := publish(g, "Bearer tok", fmt.Sprintf(`{"seq":%d,"name":"x"}`, seq)); code != 204 {
+		t.Fatalf("publish %d", code)
+	}
+	next := func(launch string) int {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/next?after=%d&launch=%s", g.ts.URL, seq-1, launch), nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0 // held past the timeout
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := next("old"); code != 0 {
+		t.Fatalf("launch old: /next answered %d; want it held", code)
+	}
+	if code := next("new"); code != 200 {
+		t.Fatalf("launch new: /next answered %d; want 200", code)
+	}
+	report := func(launch string) {
+		resp, err := http.Post(g.ts.URL+"/report", "application/json",
+			strings.NewReader(fmt.Sprintf(`{"event":"patch","seq":%d,"ok":true,"launch":%q}`, seq, launch)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.applied }
+	report("old")
+	if applied() == seq {
+		t.Fatal("a report from launch old counted as applied")
+	}
+	report("new")
+	if applied() != seq {
+		t.Fatal("a report from the current launch did not count")
+	}
+}
+
+func TestStaleLoader(t *testing.T) {
+	for _, tc := range []struct {
+		current, platform, launch string
+		stale                     bool
+	}{
+		{"new", "ios-simulator", "new", false},
+		{"new", "ios-simulator", "old", true},
+		{"new", "ios-simulator", "", false}, // an older loader or an app started by hand
+		{"", "android", "old", false},       // no launch-spec answered yet
+		{"new", "ios-device", "", true},     // a phone never polls over HTTP
+		{"new", "ios-device", "new", false},
+	} {
+		s := &Server{launchID: tc.current, lastLaunch: launchRecord{Platform: tc.platform}}
+		if got := s.staleLoader(tc.launch) != ""; got != tc.stale {
+			t.Errorf("%+v: stale %v", tc, got)
+		}
+	}
+}

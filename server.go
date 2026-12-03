@@ -227,8 +227,19 @@ func noticeSeq(n map[string]any) int64 {
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	launch := r.URL.Query().Get("launch")
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
+	if s.staleLoader(launch) != "" {
+		// Held for the whole long poll, so the app polls again in 30 s rather than at once, and
+		// left out of polling(): it is not the app the next apply is for.
+		select {
+		case <-deadline.C:
+			w.WriteHeader(204)
+		case <-r.Context().Done():
+		}
+		return
+	}
 	s.mu.Lock()
 	s.inflight++
 	s.lastPoll = time.Now()
@@ -244,7 +255,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		n, ch := s.latest, s.changed
 		s.mu.Unlock()
-		if noticeSeq(n) > after {
+		if noticeSeq(n) > after && s.staleLoader(launch) == "" {
 			writeJSON(w, 200, n)
 			return
 		}
@@ -297,8 +308,37 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	if json.Unmarshal(raw, &rec) != nil {
 		rec = map[string]any{"raw": string(raw)}
 	}
+	launch, _ := rec["launch"].(string)
+	if why := s.staleLoader(launch); why != "" {
+		// Kept in the log, but no apply waits on it.
+		rec["receivedAt"] = time.Now().UnixMilli()
+		rec["ignored"] = why
+		line, _ := json.Marshal(rec)
+		s.mu.Lock()
+		s.reportLog.Write(append(line, '\n'))
+		s.mu.Unlock()
+		w.WriteHeader(204)
+		return
+	}
 	s.ingestReport(rec)
 	w.WriteHeader(204)
+}
+
+// staleLoader says why an app polling /next or posting /report over HTTP is not the one liveswap
+// last launched, or "" when it may be. launch is the LIVESWAP_LAUNCH the app sends; a loader that
+// sends none (an older loader, an app started by hand, Android) is only turned away while the last
+// launch is on a physical iPhone, which never uses HTTP. Without this, an app left running on a
+// simulator takes the phone's patch, fails to load it, and its report answers the phone's apply.
+func (s *Server) staleLoader(launch string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case launch != "" && s.launchID != "" && launch != s.launchID:
+		return "from launch " + launch + ", not the current launch " + s.launchID
+	case launch == "" && s.lastLaunch.Platform == "ios-device":
+		return "over HTTP while the last launch is on a physical iPhone"
+	}
+	return ""
 }
 
 // ingestReport takes one report from the app's loader: a POST to /report, or a line of the reports
