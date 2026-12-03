@@ -89,9 +89,12 @@ def driver_argv(seq, out, sources):
     # On a simulator the patch leaves the app's symbols undefined and dyld binds them by name to
     # <module>.debug.dylib, which the process has already loaded. Not reading that 233 MB dylib takes
     # 80-100 ms off the link. ld warns that dynamic_lookup is deprecated on iOS-simulator. A device
-    # patch still links against the dylib: dynamic_lookup has not been tried there.
+    # patch still links against the dylib. Its one symbol from elsewhere is the token read, which
+    # is in the loader that loupe inserts, not in the app: -U leaves only that name to be bound by
+    # name when the patch loads.
     app = (["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"] if SIM
-           else [os.path.join(PRODUCTS, f"{APP_MODULE}.app/{APP_MODULE}.debug.dylib")])
+           else [os.path.join(PRODUCTS, f"{APP_MODULE}.app/{APP_MODULE}.debug.dylib"),
+                 *(["-Xlinker", "-U", "-Xlinker", "_liveswap_token_read"] if TOKENS else [])])
     return ["xcrun", "--sdk", SDK, "swiftc", "-emit-library", "-Onone",
             "-module-name", f"Live_{seq}", *flags,
             "-Xlinker", "-install_name", "-Xlinker", f"@rpath/{os.path.basename(out)}",
@@ -349,12 +352,12 @@ patch_types = []
 # type when its digest differs from the one it loaded last, a type that went back to the baseline
 # (no digest now) included.
 patch_digests = {}
-# Also set by thunk_sources, with LIVESWAP_TOKENS=1 on a simulator (the app's loader has the token
-# read): the types whose views the loader can redraw by their bodies alone (liveswap-thunk's
-# Redraw), and whether the patch has code outside any type. None leaves them out of the notice,
-# and the loader redraws every view.
+# Also set by thunk_sources, with LIVESWAP_TOKENS=1 (the app's loader has the token read): the
+# types whose views the loader can redraw by their bodies alone (liveswap-thunk's Redraw), and
+# whether the patch has code outside any type. None leaves them out of the notice, and the loader
+# redraws every view.
 patch_tokens, patch_untyped = None, False
-TOKENS = SIM and os.environ.get("LIVESWAP_TOKENS") == "1"
+TOKENS = os.environ.get("LIVESWAP_TOKENS") == "1"
 
 
 def qualified(types):

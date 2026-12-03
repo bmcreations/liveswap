@@ -150,7 +150,7 @@ func (s *Server) loadLoader() {
 // a phone.
 func otherTargetMsg(l launchRecord, target, name string) string {
 	return fmt.Sprintf("the last launch through loupe with %q was %s on %s, not on %s; launch the app on %s through loupe "+
-		"with liveswap, then apply again (liveswap runs on iOS simulators and Android only)", name, l.Package, l.Target, target, target)
+		"with liveswap, then apply again (liveswap runs on iOS simulators, physical iPhones and Android only)", name, l.Package, l.Target, target, target)
 }
 
 func (s *Server) launchRecorded() (launchRecord, bool) {

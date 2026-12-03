@@ -190,8 +190,8 @@ func (s *Server) findIOSApp(dir, pkg, sdk string) (*iosApp, *resolveError) {
 	}
 	switch len(apps) {
 	case 0:
-		return nil, &resolveError{422, "noAppTarget", fmt.Sprintf("no scheme in %s builds an app with bundle id %s for the simulator's Debug configuration; "+
-			"pass ?project= the directory of that app's Xcode project", strings.Join(tried, ", "), pkg), nil}
+		return nil, &resolveError{422, "noAppTarget", fmt.Sprintf("no scheme in %s builds an app with bundle id %s for the %s's Debug configuration; "+
+			"pass ?project= the directory of that app's Xcode project", strings.Join(tried, ", "), pkg, sdkWhere(sdk)), nil}
 	case 1:
 	default:
 		var cs []map[string]any
@@ -439,7 +439,7 @@ func (s *Server) bootstrapReason(p *project) string {
 	}
 	for _, u := range built {
 		if !slices.Contains(have, u) {
-			return "the app on the simulator is not liveswap's build of it (it was installed from Xcode or another build)"
+			return "the app on the " + sdkWhere(sdk) + " is not liveswap's build of it (it was installed from Xcode or another build)"
 		}
 	}
 	return ""
@@ -576,4 +576,12 @@ func machoUUID(path string) (string, error) {
 		p += sz
 	}
 	return "", fmt.Errorf("%s has no LC_UUID", path)
+}
+
+// sdkWhere names the device an sdk builds for, for messages.
+func sdkWhere(sdk string) string {
+	if sdk == "iphoneos" {
+		return "iPhone"
+	}
+	return "simulator"
 }
