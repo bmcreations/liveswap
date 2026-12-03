@@ -125,6 +125,9 @@ enum Liveswap {
         }
 
         let source: Source
+        /// `LIVESWAP_LAUNCH`, which liveswap set for this process. Over HTTP it goes on each poll and
+        /// report, so liveswap can tell this process from another app still polling the same port.
+        let launch = ProcessInfo.processInfo.environment["LIVESWAP_LAUNCH"].flatMap { $0.isEmpty ? nil : $0 }
         /// Where downloaded patches go (HTTP only).
         let dir: URL
         /// Each type's digest in the last patch this process loaded (see `changed`). Empty at launch:
@@ -159,7 +162,8 @@ enum Liveswap {
             guard case .http(let base) = source else { return await runFolder() }
             var seq = await startSeq(base)
             while true {
-                guard let url = URL(string: base + "/next?after=\(seq)") else { return }
+                let query = launch.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }.map { "&launch=\($0)" } ?? ""
+                guard let url = URL(string: base + "/next?after=\(seq)" + query) else { return }
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 40
                 let data: Data, resp: URLResponse
@@ -356,6 +360,8 @@ enum Liveswap {
             guard case .http(let base) = source, let url = URL(string: base + "/report") else { return }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            var fields = fields
+            if let launch { fields["launch"] = launch }
             req.httpBody = try? JSONSerialization.data(withJSONObject: fields)
             _ = try? await URLSession.shared.data(for: req)
         }
