@@ -9,11 +9,12 @@ how one apply moves through them, [limits.md](limits.md) lists what hasn't run, 
 | Route | Token | Used for |
 | --- | --- | --- |
 | `GET /seq` | no | The app reads the sequence number before its first `/next` poll |
-| `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH`; the Android runtime adds `&target=`, the loupe target it was launched on |
+| `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH`; the Android runtime adds `&target=`, the loupe target it was launched on. Both add `&pill=` to get the [edit pill](#the-edit-pill) |
 | `GET /patches/<name>` | no | The app downloads the patch files; also lists the directory |
 | `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch`, the Android runtime `target` |
 | `GET /healthz` | no | Health check; returns only `ok` and `polling` |
 | `POST /launch-spec` | no | Loupe asks how to launch an app that names the extension in `"with"` |
+| `POST /begin` | yes | Show the edit pill before an edit and take the before-shot; see [below](#post-begintargetloupe-target-id) |
 | `POST /apply` | yes | Build a patch, publish it and answer with the settled screen; see [below](#post-applytargetloupe-target-id) |
 | `POST /publish` | yes | Publish a patch without building |
 | `GET /shots/` | yes | The screenshots `/apply` links as `screenshot.url` |
@@ -391,6 +392,7 @@ A 200 from a hot swap:
 | `settle` | `stable`, `shots`, `settleMs`; with `-settle-trace`, also `timeline` |
 | `changed` | Whether the screen differs from the before-shot; absent when either shot didn't decode or the before-shot was late |
 | `beforeLate` | `true` when the before-shot returned after the patch was published, so it wasn't compared |
+| `beforeShot` | `{"from":"begin","ageMs":n}` when the before-shot came from `/begin`: `ageMs` is how long before this response it was taken. An edit that took minutes compares against a screen that may have changed since |
 | `buildMs`, `applyMs`, `uiMs`, `compareMs`, `totalMs` | Stage times; `uiMs` is the `/api/ui` read and `compareMs` the before/after pixel check |
 | `prewarmWaitMs` | Android: how long the apply waited for a prewarm that was still running |
 | `report` | The app's own report; the iOS loader's fields are below |
@@ -427,6 +429,60 @@ A 200 from the [rebuild fallback](#rebuild-fallback) has the screenshot and UI t
 
 An error carries `code` and the fields its row in the status table names: `error`, `output`, `refused`
 or `report`.
+
+## `POST /begin?target=<loupe target id>`
+
+Call it before editing, with the same token and `X-Loupe-Agent`/`X-Loupe-Session` headers as
+`/apply`. It takes the before-shot for the next `/apply` on that target, then opens a loupe
+transaction, so the app shows the [edit pill](#the-edit-pill) while you edit. The next `/apply`
+closes it. A `/begin` without an `/apply` stays up until loupe's lease runs out (90 s by default)
+or another `/begin` replaces it.
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| 200 | | `{"ok":true,"pill":true,"transaction":{...}}`, loupe's transaction |
+| 200 | | `{"ok":true,"pill":false,"note":...}`: this loupe has no `/api/transactions`, so no pill. `/apply` works as before |
+| 400 | `badRequest` | No `target` |
+| 409 and others | `loupeRefused` | loupe refused the transaction; `loupe` is its answer, such as another agent's `claimedBy` |
+| 502 | `loupeError` | loupe didn't answer |
+
+`/begin` is optional. An `/apply` without one takes its own before-shot, then opens the
+transaction itself, so the pill shows for the build and the settle.
+
+## The edit pill
+
+While an agent holds a loupe transaction on the app's target, the app draws a pill at the top of
+the screen: a spinner and "Claude is making changes…" (the name comes from `X-Loupe-Agent`). When
+the transaction closes, it turns into a check with how long the change took to reach the screen,
+such as "on screen in 0.4 s", and goes after about 1.5 s. A failed apply shows "Changes not
+applied" with the error `code` for 4 s.
+
+loupe owns the transaction (`POST`, `DELETE` and a long-polled `GET` on `/api/transactions`, from
+loupe's `feat/agent-transactions`). liveswap:
+
+- opens one on `/begin` and on `/apply`, renews it every 30 s while the apply runs, and closes it
+  on every way out of `/apply`: `done` once the settle shots are in, `error` with the error's `code`
+  otherwise. A rebuild changes the text to "… is rebuilding the app…";
+- follows the target's transaction with one long-poll watcher, so a transaction another caller
+  opens or closes shows too;
+- holds the pill back from the moment a patch is published or a relaunch starts until the settle
+  shots are in, so the settle screenshot has no pill in it. The check shows before the `ui` read,
+  which leaves it out because the pill isn't an accessibility element.
+
+A loupe without the route answers its `GET` or `POST` with a bare 404. liveswap logs that once and
+turns the pill off until it restarts; `/apply` is unchanged. A 404 with loupe's JSON `error` means
+loupe doesn't list the target yet, and the watcher tries again.
+
+On the wire, the loader adds `pill=<the last pillSeq it got>` (0 at first) to its `/next` poll.
+Every answer to such a poll carries `pill` and `pillSeq`, either inside a notice or alone, without
+`seq`, when only the pill changed. `pill` is `null` for none, or
+`{"state","text","detail","ttlMs"}` with `state` one of `working`, `done` or `error`. A loader
+removes a pill when its `ttlMs` runs out. A notice always comes with `pill: null`, and the loader
+takes the pill down, waiting for the frame to commit, before it applies the patch.
+
+The pill isn't an accessibility element. On iOS it is a window above the app's that takes no
+touches; on Android it is a child of the focused activity's decor view, marked not important for
+accessibility, which needs API 29 or later. A Revyl build links the same loader.
 
 ## Rebuild fallback
 

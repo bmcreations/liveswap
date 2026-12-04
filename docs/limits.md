@@ -42,6 +42,18 @@
 
 ## Not yet done
 
+- The edit pill hasn't run on a device yet; the server and Android poll loop are tested against a
+  fake loupe and the iOS loader's parser in `loader_test.py`. It needs loupe's
+  `/api/transactions` (`feat/agent-transactions`); against an older loupe there is no pill.
+- No pill on a physical iPhone (the run-folder loader) or on Android below API 29, where the
+  runtime has no public way to find the activity's window.
+- On a Revyl simulator the pill hasn't been tried.
+- `/begin`'s before-shot is kept until the next `/apply` on that target. After a long edit, the
+  screen may have changed for another reason, so `changed` can be noisy; `beforeShot.ageMs` says
+  how old the shot was.
+- liveswap follows one target's transaction: the last one launched, begun or applied. A second
+  device under the same liveswap shows no pill.
+
 - A relaunch drops the patches the old process had. On iOS the next apply carries them all again,
   since each patch is built against the baseline. On Android it does too when the builder has the
   classes that match the installed APK (see "[Android warm compiler](notes/android-warm-compiler.md)"). It doesn't have them when

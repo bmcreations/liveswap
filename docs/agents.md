@@ -26,6 +26,13 @@ X-Loupe-Session: <your session id>
 
 One apply runs at a time. Wait for the answer before the next edit's apply.
 
+Before you start editing, you can call `POST /begin?target=<id>` with the same token and headers.
+The app then shows "Claude is making changes…" at the top of the screen while you edit, and the
+next apply turns it into a check. `/begin` also takes the before-shot then, so `changed` compares
+against the screen from before your edit. If you call `/begin` and then don't apply, the pill
+stays up for loupe's lease, 90 s by default. See
+[`POST /begin`](reference.md#post-begintargetloupe-target-id).
+
 ## Reading the answer
 
 A 200 means the change is on screen. It carries:
