@@ -8,13 +8,15 @@
 - Android on a physical device has run through a loupe launch on one phone, a Seeker
   (Android 16, USB), with the porchlight sample app: a warm patch that changed the "Today" text took
   2.9 s end to end, a Gradle one 6.5 s, and a refused edit fell back to a rebuild, install and
-  relaunch in 6.0 s. On a Firebase Pixel 10 (API 36, which loupe reaches as adb over TCP on
-  `localhost:<port>`) with the same APK, the agent attached, but SELinux denied the app
-  `connectto` on the abstract socket `adb reverse` sets up (`tcontext=u:r:shell:s0`), so the
-  app never reached liveswap: the apply answered
-  `noReport` after 20 s and the refused edit `appNotPolling`. Loupe's `reverse` only maps
-  `localabstract`; a TCP reverse would need a loupe change and the `INTERNET` permission in the
-  app. Why the Seeker allows the connection hasn't been checked.
+  relaunch in 6.0 s. It has also run on one Firebase Pixel 10 (API 36, which loupe reaches as
+  adb over TCP on `localhost:<port>`), with porchlight's clean build: a Gradle patch that changed
+  the "Today" text took 9.1 s end to end, 2.2 s of it downloading the patch's 3 classes, and a refused edit
+  fell back to a rebuild, install and relaunch in 49.9 s, 39.5 s of it the install. On a
+  Firebase device SELinux denies the app `connectto` on the socket `adb reverse` sets up
+  (`tcontext=u:r:shell:s0`), so this needs a loupe with
+  [loupe #198](https://github.com/bmcreations/loupe/pull/198), which relays the socket from
+  inside the app's uid (`run-as`) instead, and the Firebase reservation must be held by that
+  loupe. Before #198 the apply answered `noReport` after 20 s.
 - iOS patches replace function and computed-property bodies. The builder refuses a change to a
   stored property, type, signature, conformance or initializer, or to a file in a Swift package.
 - On Android the builder refuses a change to a class initializer, such as a top-level or companion
@@ -41,8 +43,8 @@
   loupe) still needs `attach.sh`, and again after
   each relaunch. The rebuild fallback can't relaunch such an app: with no launch recorded, a
   refused edit answers 409 `noLaunch`.
-- The rebuild fallback has run on one simulator, one emulator and one Android phone (the Seeker
-  above), with incremental builds of the two test apps in "[Rebuild fallback](notes/rebuild-fallback.md)". A patch the Android app rejects (409 `needsRebuild`) doesn't
+- The rebuild fallback has run on one simulator, one emulator, one Android phone (the Seeker
+  above) and one Firebase Pixel 10, with incremental builds of the two test apps in "[Rebuild fallback](notes/rebuild-fallback.md)". A patch the Android app rejects (409 `needsRebuild`) doesn't
   fall back. The Android builder doesn't refuse a class's first initializer, such as a file's first
   top-level `val`, so that edit goes out as a patch and doesn't fall back either; what the app does
   with that patch hasn't been run.

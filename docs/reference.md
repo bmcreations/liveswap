@@ -34,8 +34,8 @@ so how the app reaches it depends on where the app runs:
   `127.0.0.1:18492`. `adb reverse` is the route this doc uses (`ssh -R` or a relay would also
   work), and the app's poll URL must point at `127.0.0.1` for it. A launch through loupe needs
   neither: it uses the abstract socket under "[Launch through loupe](#launch-through-loupe)",
-  which has run on a phone over USB and was refused by SELinux on a Firebase device (see
-  [limits.md](limits.md)).
+  which has run on a phone over USB and on a Firebase device (a Firebase device needs loupe #198;
+  see [limits.md](limits.md)).
 
 An app whose debug client hard-codes another base URL, such as a VPN address, won't reach a
 loopback-only listener until that URL changes. Until then, `-addr` can be set to the app's
