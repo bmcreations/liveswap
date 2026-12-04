@@ -1,0 +1,540 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// The edit pill: the app's loader draws "Claude is making changes…" while an agent holds a loupe
+// transaction on the app's target, a check once the change is on screen, and nothing otherwise.
+// loupe owns the transaction (POST, DELETE and a long-polled GET on /api/transactions); liveswap
+// opens and closes one around /apply and /begin, follows the target's with a watcher, and hands
+// the pill to the loader on /next.
+
+// transaction is loupe's record of one agent's edit on a target.
+type transaction struct {
+	ID        string `json:"id"`
+	Target    string `json:"target"`
+	Agent     string `json:"agent"`
+	Session   string `json:"session"`
+	State     string `json:"state"` // open, done, error, expired or cancelled
+	Text      string `json:"text"`
+	Files     int    `json:"files"`
+	Detail    string `json:"detail"`
+	OpenedAt  int64  `json:"openedAt"`
+	ExpiresAt int64  `json:"expiresAt"`
+	Seq       int64  `json:"seq"`
+}
+
+const (
+	txPath = "/api/transactions"
+	// txWait is the watcher's long poll. loupe caps it at 30 s; a shorter one ends inside any
+	// client timeout and lets a stopped watcher notice sooner.
+	txWait = 25 * time.Second
+	// txRefresh is how often a running /apply renews its lease, well inside loupe's 90 s default.
+	txRefresh = 30 * time.Second
+	// donePillMs and errorPillMs bound how long a closed transaction's pill stays up. The loader
+	// takes a done pill down after about 1.5 s on its own.
+	donePillMs  = 4000
+	errorPillMs = 4000
+)
+
+// errTxOff is what the transaction calls return once loupe has answered 404 on the route.
+var errTxOff = errors.New("loupe has no /api/transactions route")
+
+// txDo sends one request to /api/transactions. A 404 on GET or POST without loupe's JSON error
+// means this loupe has no such route: the pill is turned off for the life of this server, with one
+// log line. A 404 with one (a target loupe doesn't list yet) is an ordinary error.
+func (s *Server) txDo(ctx context.Context, method string, q url.Values, body any, from http.Header) ([]byte, error) {
+	if s.txIsOff() {
+		return nil, errTxOff
+	}
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	c := s.loupe
+	req, err := http.NewRequestWithContext(ctx, method, c.base+txPath+"?"+q.Encode(), rd)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	for _, h := range passHeaders {
+		if v := from.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	// slow has no timeout short enough to cut a long poll; ctx bounds every call.
+	resp, err := c.slow.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound && method != http.MethodDelete && !loupeError(b) {
+		s.txTurnOff()
+		return nil, errTxOff
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, &statusError{txPath, resp.StatusCode, string(bytes.TrimSpace(b))}
+	}
+	return b, nil
+}
+
+// loupeError reports whether b is one of loupe's own JSON errors, such as {"error":"no target
+// \"x\""} for a target loupe doesn't list. A loupe without the transaction routes answers 404 from
+// its catch-all, with no such body.
+func loupeError(b []byte) bool {
+	var e struct {
+		Error *string `json:"error"`
+	}
+	return json.Unmarshal(b, &e) == nil && e.Error != nil
+}
+
+func (s *Server) txIsOff() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.txOff
+}
+
+func (s *Server) txTurnOff() {
+	s.mu.Lock()
+	was := s.txOff
+	s.txOff = true
+	s.mu.Unlock()
+	if !was {
+		log.Printf("liveswap: loupe answered 404 on %s, so it has no agent transactions; the edit pill is off until liveswap restarts", txPath)
+	}
+}
+
+// txOpen opens the caller's transaction on target, or renews its lease and text.
+func (s *Server) txOpen(ctx context.Context, target string, from http.Header, text string) (*transaction, error) {
+	body := map[string]any{}
+	if text != "" {
+		body["text"] = text
+	}
+	b, err := s.txDo(ctx, http.MethodPost, url.Values{"target": {target}}, body, from)
+	if err != nil {
+		return nil, err
+	}
+	var t transaction
+	if err := json.Unmarshal(b, &t); err != nil {
+		return nil, fmt.Errorf("%s: %v", txPath, err)
+	}
+	return &t, nil
+}
+
+// txClose closes the caller's transaction on target. It returns nil, nil when the caller has none
+// open: another agent's POST replaced it, its lease ran out, or it was never opened.
+func (s *Server) txClose(ctx context.Context, target string, from http.Header, outcome, detail string) (*transaction, error) {
+	q := url.Values{"target": {target}, "outcome": {outcome}}
+	if detail != "" {
+		q.Set("detail", clipBytes(detail, 120))
+	}
+	b, err := s.txDo(ctx, http.MethodDelete, q, nil, from)
+	var se *statusError
+	if errors.As(err, &se) && se.status == http.StatusNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var t transaction
+	if err := json.Unmarshal(b, &t); err != nil {
+		return nil, fmt.Errorf("%s: %v", txPath, err)
+	}
+	return &t, nil
+}
+
+// txGet reads target's transaction. With after >= 0 it long-polls until loupe's seq differs from
+// after or txWait runs out.
+func (s *Server) txGet(ctx context.Context, target string, after int64) (*transaction, int64, error) {
+	q := url.Values{"target": {target}}
+	if after >= 0 {
+		q.Set("after", strconv.FormatInt(after, 10))
+		q.Set("wait", txWait.String())
+	}
+	b, err := s.txDo(ctx, http.MethodGet, q, nil, http.Header{})
+	if err != nil {
+		return nil, 0, err
+	}
+	var env struct {
+		Transaction *transaction `json:"transaction"`
+		Seq         int64        `json:"seq"`
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		return nil, 0, fmt.Errorf("%s: %v", txPath, err)
+	}
+	return env.Transaction, env.Seq, nil
+}
+
+// clipBytes cuts s to at most n bytes without splitting a UTF-8 character.
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[:n]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// pillFor is what the loader shows for t: nil for no pill. now is in Unix ms.
+func pillFor(t *transaction, now int64) map[string]any {
+	if t == nil {
+		return nil
+	}
+	switch t.State {
+	case "open":
+		ttl := t.ExpiresAt - now
+		if ttl <= 0 {
+			return nil
+		}
+		return map[string]any{"id": t.ID, "state": "working", "text": workingText(t), "expiresAt": t.ExpiresAt}
+	case "done":
+		return map[string]any{"id": t.ID, "state": "done", "text": "Changes applied", "detail": t.Detail, "ttlMs": donePillMs}
+	case "error":
+		return map[string]any{"id": t.ID, "state": "error", "text": "Changes not applied", "detail": t.Detail, "ttlMs": errorPillMs}
+	}
+	return nil // expired, cancelled
+}
+
+// workingText is the open pill's line: the transaction's text, or "<Agent> is making changes…".
+func workingText(t *transaction) string {
+	if t.Text != "" {
+		return t.Text
+	}
+	if t.Agent == "" {
+		return "Making changes…"
+	}
+	return agentName(t.Agent) + " is making changes…"
+}
+
+func samePill(a, b map[string]any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	for _, k := range []string{"id", "state", "text", "detail", "expiresAt"} {
+		if fmt.Sprint(a[k]) != fmt.Sprint(b[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// setPill records the pill for the watched target and wakes /next when what it sends changes. A
+// refreshed lease counts, since the loader takes the pill down when its ttlMs runs out.
+func (s *Server) setPill(p map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if samePill(s.pill, p) {
+		s.pill = p
+		return
+	}
+	s.pill = p
+	if !s.pillHeld {
+		s.bumpPillLocked()
+	}
+}
+
+// holdPill hides the pill from the moment a change goes to the app (a patch published, a relaunch
+// started) until the settle screenshots are taken, so they don't show it.
+func (s *Server) holdPill(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pillHeld == on {
+		return
+	}
+	s.pillHeld = on
+	if s.pill != nil {
+		s.bumpPillLocked()
+	}
+}
+
+func (s *Server) bumpPillLocked() {
+	s.pillSeq++
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+// pillLocked is the pill /next sends: none while held. A working pill's ttlMs counts from now,
+// to the lease's end.
+func (s *Server) pillLocked() map[string]any {
+	if s.pillHeld || s.pill == nil {
+		return nil
+	}
+	p := map[string]any{}
+	for k, v := range s.pill {
+		p[k] = v
+	}
+	if exp, ok := p["expiresAt"].(int64); ok {
+		delete(p, "expiresAt")
+		ttl := exp - time.Now().UnixMilli()
+		if ttl <= 0 {
+			return nil
+		}
+		p["ttlMs"] = ttl
+	}
+	return p
+}
+
+// watch makes sure a watcher follows target's transaction, replacing one on another target. One
+// watcher serves every loader: liveswap answers /next only for the app of its last launch.
+func (s *Server) watch(target string) {
+	if target == "" || s.loupe == nil || s.loupe.base == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.txOff || s.watchTarget == target {
+		s.mu.Unlock()
+		return
+	}
+	if s.watchStop != nil {
+		s.watchStop()
+	}
+	ctx, cancel := context.WithCancel(s.stopCtx())
+	s.watchTarget, s.watchStop = target, cancel
+	s.pill = nil
+	s.bumpPillLocked()
+	s.mu.Unlock()
+	go s.runWatch(ctx, target)
+}
+
+// runWatch long-polls loupe for target's transaction and keeps s.pill in step with it. It starts,
+// and starts again after an error, with a GET without after: loupe's seq survives a restart only as
+// a value that never goes back, so the first read takes whatever seq loupe has.
+func (s *Server) runWatch(ctx context.Context, target string) {
+	after := int64(-1)
+	for ctx.Err() == nil {
+		t, seq, err := s.txGet(ctx, target, after)
+		if errors.Is(err, errTxOff) || ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			// A target loupe doesn't list (404 with loupe's error) has no transaction to show;
+			// the watcher keeps asking, as the loader keeps polling, until loupe lists it.
+			var se *statusError
+			if errors.As(err, &se) && se.status == http.StatusNotFound {
+				s.setPill(nil)
+			}
+			after = -1
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+			}
+			continue
+		}
+		s.setPill(pillFor(t, time.Now().UnixMilli()))
+		after = seq
+	}
+}
+
+// watchTargetFor is the target a polling loader is for: the one it names (Android), else the
+// last launch's, else the one the watcher already follows.
+func (s *Server) watchTargetFor(target string) string {
+	if target != "" {
+		return target
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastLaunch.Target != "" {
+		return s.lastLaunch.Target
+	}
+	return s.watchTarget
+}
+
+// beginShot is the screen /begin found before it opened a transaction: the before shot of the
+// next /apply on that target, which would otherwise show the pill.
+type beginShot struct {
+	target string
+	b      []byte
+	at     time.Time
+}
+
+// handleBegin opens a transaction on loupe for the caller before it edits, so the app shows the
+// pill while the agent works. /apply closes it.
+func (s *Server) handleBegin(w http.ResponseWriter, r *http.Request) {
+	target := r.URL.Query().Get("target")
+	if target == "" {
+		writeJSON(w, 400, map[string]any{"ok": false, "code": "badRequest", "error": "target is required"})
+		return
+	}
+	if s.txIsOff() {
+		writeJSON(w, 200, map[string]any{"ok": true, "pill": false, "note": "loupe has no " + txPath + " route, so no pill is shown; /apply works without it"})
+		return
+	}
+	// The screen before the edit, taken before the pill can appear on it.
+	b, _ := s.loupe.screenshot(target, r.Header)
+	s.mu.Lock()
+	s.begun = &beginShot{target, b, time.Now()}
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	t, err := s.txOpen(ctx, target, r.Header, "")
+	if errors.Is(err, errTxOff) {
+		writeJSON(w, 200, map[string]any{"ok": true, "pill": false, "note": "loupe has no " + txPath + " route, so no pill is shown; /apply works without it"})
+		return
+	}
+	var se *statusError
+	if errors.As(err, &se) {
+		var body any = se.body
+		var m map[string]any
+		if json.Unmarshal([]byte(se.body), &m) == nil {
+			body = m
+		}
+		writeJSON(w, se.status, map[string]any{"ok": false, "code": "loupeRefused", "error": "loupe refused the transaction", "loupe": body})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"ok": false, "code": "loupeError", "error": err.Error()})
+		return
+	}
+	s.watch(target)
+	s.setPill(pillFor(t, time.Now().UnixMilli()))
+	writeJSON(w, 200, map[string]any{"ok": true, "pill": true, "transaction": t})
+}
+
+// takeBegun returns and forgets /begin's shot of target, or nil.
+func (s *Server) takeBegun(target string) *beginShot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.begun
+	s.begun = nil
+	if b == nil || b.target != target {
+		return nil
+	}
+	return b
+}
+
+// applyTx is one /apply's transaction: opened after the before shot, renewed while the apply
+// runs, closed once on whichever path the apply ends.
+type applyTx struct {
+	s      *Server
+	target string
+	from   http.Header
+	opened chan struct{} // closed once the open was sent, or skipped
+	stop   chan struct{} // ends the lease renewal
+	closed bool
+}
+
+// openApplyTx opens (or renews) the caller's transaction once shot has run, so the before shot
+// is taken without the pill, and renews it every txRefresh until close. A full build can outlast
+// a lease.
+func (s *Server) openApplyTx(target string, from http.Header, shot func()) *applyTx {
+	tx := &applyTx{s: s, target: target, from: from.Clone(), opened: make(chan struct{}), stop: make(chan struct{})}
+	go func() {
+		shot()
+		if s.txIsOff() {
+			close(tx.opened)
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.stopCtx(), 10*time.Second)
+		t, err := s.txOpen(ctx, target, tx.from, "")
+		cancel()
+		if err == nil {
+			s.watch(target)
+			s.setPill(pillFor(t, time.Now().UnixMilli()))
+		}
+		close(tx.opened)
+		if err != nil {
+			return
+		}
+		tick := time.NewTicker(txRefresh)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				ctx, cancel := context.WithTimeout(s.stopCtx(), 10*time.Second)
+				s.txOpen(ctx, target, tx.from, "")
+				cancel()
+			case <-tx.stop:
+				return
+			}
+		}
+	}()
+	return tx
+}
+
+// setText renews the lease with new text, such as the rebuild fallback's.
+func (tx *applyTx) setText(text string) {
+	if tx == nil {
+		return
+	}
+	<-tx.opened
+	ctx, cancel := context.WithTimeout(tx.s.stopCtx(), 10*time.Second)
+	defer cancel()
+	if t, err := tx.s.txOpen(ctx, tx.target, tx.from, text); err == nil {
+		tx.s.setPill(pillFor(t, time.Now().UnixMilli()))
+	}
+}
+
+// close ends the transaction with outcome and detail, once: later calls do nothing. It waits for
+// the open, so a slow open cannot land after the close and leave a pill up for a whole lease.
+func (tx *applyTx) close(outcome, detail string) {
+	if tx == nil || tx.closed {
+		return
+	}
+	tx.closed = true
+	close(tx.stop)
+	select {
+	case <-tx.opened:
+	case <-time.After(15 * time.Second):
+	}
+	ctx, cancel := context.WithTimeout(tx.s.stopCtx(), 10*time.Second)
+	defer cancel()
+	if t, err := tx.s.txClose(ctx, tx.target, tx.from, outcome, detail); err == nil && t != nil {
+		tx.s.setPill(pillFor(t, time.Now().UnixMilli()))
+	}
+}
+
+// doneDetail is the closed transaction's detail for a successful apply: how long the change took
+// to reach the screen. iOS reports shownMs; the Android runtime reports once it has applied and
+// redrawn, which applyMs (publish to report) covers. A rebuild says how long the whole apply took.
+func doneDetail(resp map[string]any, elapsed time.Duration) string {
+	if resp["fallback"] != nil {
+		return fmt.Sprintf("rebuilt in %.0f s", elapsed.Seconds())
+	}
+	if t, ok := resp["timings"].(map[string]any); ok {
+		if ms, ok := t["shownMs"].(float64); ok {
+			return fmt.Sprintf("on screen in %.1f s", ms/1000)
+		}
+	}
+	if ms, ok := resp["applyMs"].(int64); ok {
+		return fmt.Sprintf("on screen in %.1f s", float64(ms)/1000)
+	}
+	return ""
+}
+
+// rebuildText is the pill's line while the fallback rebuilds and relaunches the app.
+func rebuildText(from http.Header) string {
+	return agentName(from.Get("X-Loupe-Agent")) + " is rebuilding the app…"
+}
+
+// agentName is an X-Loupe-Agent value as the pill writes it: "claude" is "Claude".
+func agentName(agent string) string {
+	if agent == "" {
+		return "Liveswap"
+	}
+	return strings.ToUpper(agent[:1]) + agent[1:]
+}

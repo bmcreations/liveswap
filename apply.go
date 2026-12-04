@@ -134,10 +134,30 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// applies.jsonl with where its time went.
 	var prewarmWaitMs int64
 	var proj *project // project mode: what the apply's project resolved to
+	// The apply's loupe transaction, which the app shows as the edit pill. Every way out closes it
+	// and lets the pill show again; a request dropped before it replies closes it as an error.
+	var tx *applyTx
+	defer s.holdPill(false)
+	defer func() { tx.close("error", "cancelled") }()
 	reply := func(code int, m map[string]any) {
 		if _, ok := m["totalMs"]; !ok {
 			m["totalMs"] = time.Since(start).Milliseconds()
 		}
+		if code == 200 {
+			tx.close("done", doneDetail(m, time.Since(start)))
+		} else {
+			code, _ := m["code"].(string)
+			if tx == nil {
+				// Refused before the apply opened its own: close the one /begin opened.
+				ctx, cancel := context.WithTimeout(s.stopCtx(), 10*time.Second)
+				if t, err := s.txClose(ctx, target, r.Header, "error", code); err == nil && t != nil {
+					s.setPill(pillFor(t, time.Now().UnixMilli()))
+				}
+				cancel()
+			}
+			tx.close("error", code)
+		}
+		s.holdPill(false)
 		if _, ok := m["project"]; !ok && proj != nil {
 			m["project"] = proj.answer()
 		}
@@ -183,11 +203,18 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		b  []byte
 		at time.Time
 	}
+	// The transaction opens once the before shot is in, so the shot has no pill on it. A /begin
+	// on this target already took one, before its own pill.
 	before := make(chan shot, 1)
-	go func() {
+	begun := s.takeBegun(target)
+	tx = s.openApplyTx(target, r.Header, func() {
+		if begun != nil {
+			before <- shot{begun.b, begun.at}
+			return
+		}
 		b, _ := s.loupe.screenshot(target, r.Header)
 		before <- shot{b, time.Now()}
-	}()
+	})
 
 	// finish reads the settled screen and the tree into resp and replies. sent is when the change
 	// went to the app (a patch published, a relaunch started); a before shot taken after it may
@@ -198,6 +225,15 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		// and an app that cannot tell.
 		// The tree is read after, so it describes the settled screen.
 		sh := s.settle(target, r.Header)
+		// The screen is read; the pill may come back, now as the closed transaction's check. The
+		// tree read below leaves it out, as it is no accessibility element.
+		if sh.err == nil {
+			tx.close("done", doneDetail(resp, time.Since(start)))
+		}
+		s.holdPill(false)
+		if begun != nil {
+			resp["beforeShot"] = map[string]any{"from": "begin", "ageMs": time.Since(begun.at).Milliseconds()}
+		}
 		var tr struct {
 			raw json.RawMessage
 			err error
@@ -263,6 +299,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// rebuild runs the fallback and answers. seq names its screenshot; buildMs is the patch build
 	// that found the refusal.
 	rebuild := func(seq, buildMs int64, why *refusedError) {
+		tx.setText(rebuildText(r.Header))
 		sent := time.Now()
 		code, m := s.rebuild(target, r.Header, why)
 		m["target"], m["seq"] = target, seq
@@ -299,6 +336,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 				reply(500, map[string]any{"ok": false, "code": "bootstrapFailed", "error": "writing the baseline build's arguments: " + err.Error()})
 				return
 			}
+			tx.setText(rebuildText(r.Header))
 			seq, sent := s.nextSeq(), time.Now()
 			code, m := s.fullBuild(target, r.Header, nil, "bootstrap")
 			m["target"], m["seq"], m["reason"] = target, seq, why
@@ -352,6 +390,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		reports, done := s.expectReport(a.seq)
 		defer done()
 		br.notice["seq"] = float64(a.seq)
+		// The loader takes the pill down before it applies the patch, so its report, and the
+		// settle shots after it, come after the pill is off the screen.
+		s.holdPill(true)
 		s.publish(br.notice)
 		a.published = time.Now()
 		if l, _ := s.launchRecorded(); l.Platform == "ios-device" {

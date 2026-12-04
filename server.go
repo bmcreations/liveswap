@@ -100,6 +100,15 @@ type Server struct {
 	thunk    string // liveswap-thunk's path, once built
 
 	tunnel net.Listener // the tunnel listener with -revyl; nil when off
+
+	// The edit pill (pill.go), under mu.
+	txOff       bool               // loupe answered 404 on /api/transactions: no pill for this run
+	pill        map[string]any     // what the loader should show for the watched target; nil for none
+	pillSeq     int64              // advanced each time what /next sends as the pill changes
+	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends
+	watchTarget string             // the target whose transaction the watcher follows
+	watchStop   context.CancelFunc // stops that watcher
+	begun       *beginShot         // /begin's before shot, for the next /apply on its target
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -110,6 +119,7 @@ func NewServer(cfg Config) (*Server, error) {
 		counter:    time.Now().Unix(),
 		latest:     map[string]any{"seq": float64(0)},
 		changed:    make(chan struct{}),
+		pillSeq:    time.Now().UnixMilli(), // above any seq a loader kept from an earlier run
 		waiters:    map[int64]chan map[string]any{},
 		holder:     newToolHolder(),
 	}
@@ -196,6 +206,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /report", s.handleReport)
 	mux.HandleFunc("POST /launch-spec", s.handleLaunchSpec)
 	mux.HandleFunc("POST /apply", s.requireToken(s.handleApply))
+	mux.HandleFunc("POST /begin", s.requireToken(s.handleBegin))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "polling": s.polling()})
 	})
@@ -269,9 +280,17 @@ func noticeSeq(n map[string]any) int64 {
 	return int64(f)
 }
 
+// handleNext answers the first notice past after, holding up to 30 s for one. A loader that draws
+// the edit pill sends pill=<the pillSeq it last got> (0 at first). Every answer to it carries
+// "pill" (an object, or null for none) and "pillSeq": merged into a new notice, or alone with no
+// "seq" when only the pill changed. The loader takes the pill first, so with a patch, which
+// always comes with a null pill, the pill is gone before the patch is applied and reported.
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	launch, target := r.URL.Query().Get("launch"), r.URL.Query().Get("target")
+	pillParam := r.URL.Query().Get("pill")
+	wantPill := pillParam != ""
+	havePill, _ := strconv.ParseInt(pillParam, 10, 64)
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	if s.staleLoader(launch, target) != "" {
@@ -295,12 +314,28 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		s.lastPoll = time.Now()
 		s.mu.Unlock()
 	}()
+	if wantPill {
+		s.watch(s.watchTargetFor(target))
+	}
 	for {
 		s.mu.Lock()
 		n, ch := s.latest, s.changed
+		pill, pillSeq := s.pillLocked(), s.pillSeq
 		s.mu.Unlock()
-		if noticeSeq(n) > after && s.staleLoader(launch, target) == "" {
-			writeJSON(w, 200, n)
+		newNotice := noticeSeq(n) > after
+		newPill := wantPill && pillSeq != havePill
+		if (newNotice || newPill) && s.staleLoader(launch, target) == "" {
+			if !wantPill {
+				writeJSON(w, 200, n)
+				return
+			}
+			out := map[string]any{"pill": pill, "pillSeq": pillSeq}
+			if newNotice {
+				for k, v := range n {
+					out[k] = v
+				}
+			}
+			writeJSON(w, 200, out)
 			return
 		}
 		select {

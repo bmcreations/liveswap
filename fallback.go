@@ -273,6 +273,8 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 	}
 	s.setRebuildPending(true)
 
+	// The relaunched app polls /next at once; it shows no pill until the apply has its screenshot.
+	s.holdPill(true)
 	t = time.Now()
 	err = s.loupe.install(ctx, target, l.Platform, file, from)
 	timings["installMs"] = time.Since(t).Milliseconds()

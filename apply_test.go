@@ -255,8 +255,9 @@ func TestApplyOK(t *testing.T) {
 	// headers and token reach loupe
 	g.loupe.mu.Lock()
 	defer g.loupe.mu.Unlock()
-	// the screen before, the screen after, the tree
-	if len(g.loupe.headers) != 3 {
+	// the screen before, the screen after, the tree, and the transaction open this fake loupe
+	// has no route for
+	if len(g.loupe.headers) != 4 || !strings.HasPrefix(g.loupe.paths[1], "/api/transactions?") {
 		t.Fatalf("loupe calls %v", g.loupe.paths)
 	}
 	for i, h := range g.loupe.headers {
