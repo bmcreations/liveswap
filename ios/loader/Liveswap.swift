@@ -1073,6 +1073,8 @@ func liveswapBundleUUIDs() -> [String] {
             setContent(pill, still: still)
             place(window, width: width(of: pill.line))
             appear(window, still: still)
+            // A patch takes the working pill down at once, so the check usually arrives this way.
+            if !still { land(pill.state, settled: Motion.appear) }
         } else if changed {
             change(to: pill, still: still)
         }
@@ -1175,16 +1177,26 @@ func liveswapBundleUUIDs() -> [String] {
             icon.transform = CGAffineTransform(scaleX: Motion.iconFrom, y: Motion.iconFrom)
             UIView.animate(withDuration: Motion.iconSwap, delay: 0, usingSpringWithDamping: Motion.iconDamping,
                            initialSpringVelocity: 0, options: []) { icon.transform = .identity }
-            switch pill.state {
-            case .working: break
-            case .done:
-                badge.drawOn()
-                DispatchQueue.main.asyncAfter(deadline: .now() + Motion.checkDraw) {
-                    if change == changes { emphasise("transform.scale", [1, Motion.popScale, 1], [0, 0.4, 1], Motion.pop) }
-                }
-            case .error:
-                emphasise("transform.translation.y", Motion.nudgeY, [0, 0.25, 0.5, 0.75, 1], Motion.nudge)
-            }
+            land(pill.state, settled: 0)
+        }
+    }
+
+    /// A done pill's check draws on and the capsule pops once both the check and the capsule's own
+    /// move (`settled` from now) are over; an error nudges once the capsule has settled.
+    private static func land(_ state: LiveswapPill.State, settled: TimeInterval) {
+        let change = changes
+        let emphasis: () -> Void
+        switch state {
+        case .working: return
+        case .done:
+            badge.drawOn()
+            emphasis = { emphasise("transform.scale", [1, Motion.popScale, 1], [0, 0.4, 1], Motion.pop) }
+        case .error:
+            emphasis = { emphasise("transform.translation.y", Motion.nudgeY, [0, 0.25, 0.5, 0.75, 1], Motion.nudge) }
+        }
+        let delay = state == .done ? max(settled, Motion.checkDraw) : settled
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            if change == changes { emphasis() }
         }
     }
 

@@ -228,6 +228,8 @@ final class PillView implements Pill.Shower {
         pill.setTranslationY(dp(c, APPEAR_Y_DP));
         pill.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
                 .setDuration(APPEAR_MS).setInterpolator(SPRING).start();
+        // A patch takes the working pill down at once, so the check usually arrives this way.
+        land(p, APPEAR_MS);
     }
 
     private void disappear(final int shown) {
@@ -297,22 +299,35 @@ final class PillView implements Pill.Shower {
                 icon.setScaleY(ICON_FROM);
                 icon.animate().scaleX(1f).scaleY(1f)
                         .setDuration(ICON_SWAP_MS).setInterpolator(new OvershootInterpolator(ICON_TENSION)).start();
-                if (ok) {
-                    badge.drawOn();
-                    main.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (change == changes) emphasise(POP_MS, PropertyValuesHolder.ofKeyframe(View.SCALE_X, pop()),
-                                    PropertyValuesHolder.ofKeyframe(View.SCALE_Y, pop()));
-                        }
-                    }, CHECK_DRAW_MS);
-                } else if (!working) {
-                    Keyframe[] k = new Keyframe[NUDGE_Y_DP.length];
-                    for (int i = 0; i < k.length; i++) k[i] = Keyframe.ofFloat(i / (k.length - 1f), dp(c, NUDGE_Y_DP[i]));
-                    emphasise(NUDGE_MS, PropertyValuesHolder.ofKeyframe(View.TRANSLATION_Y, k));
-                }
+                land(p, 0);
             }
         }, TEXT_OUT_MS + TEXT_GAP_MS);
+    }
+
+    /**
+     * A done pill's check draws on and the capsule pops once both the check and the capsule's own
+     * move ({@code settled} ms from now) are over; an error nudges once the capsule has settled.
+     */
+    private void land(Pill p, long settled) {
+        if (p.state.equals("working")) return;
+        final boolean ok = p.state.equals("done");
+        final int change = changes;
+        final Context c = pill.getContext();
+        if (ok) badge.drawOn();
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (change != changes) return;
+                if (ok) {
+                    emphasise(POP_MS, PropertyValuesHolder.ofKeyframe(View.SCALE_X, pop()),
+                            PropertyValuesHolder.ofKeyframe(View.SCALE_Y, pop()));
+                    return;
+                }
+                Keyframe[] k = new Keyframe[NUDGE_Y_DP.length];
+                for (int i = 0; i < k.length; i++) k[i] = Keyframe.ofFloat(i / (k.length - 1f), dp(c, NUDGE_Y_DP[i]));
+                emphasise(NUDGE_MS, PropertyValuesHolder.ofKeyframe(View.TRANSLATION_Y, k));
+            }
+        }, ok ? Math.max(settled, CHECK_DRAW_MS) : settled);
     }
 
     private static Keyframe[] pop() {
