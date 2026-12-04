@@ -478,8 +478,9 @@ On the wire, the loader adds `pill=<the last pillSeq it got>` (0 at first) to it
 Every answer to such a poll carries `pill` and `pillSeq`, either inside a notice or alone, without
 `seq`, when only the pill changed. `pill` is `null` for none, or
 `{"state","text","detail","ttlMs","accent"}` with `state` one of `working`, `done` or `error`.
-`accent` is a working pill's `#RRGGBB` cursor colour, from the same hash of the agent's name as
-loupe's `web/cursor.js`. A loader
+`accent` is a working pill's `#RRGGBB` cursor colour: the `accent` loupe puts on the transaction,
+or, from a loupe without it (before loupe #208), the same hash of the agent's name as loupe's
+`web/cursor.js`. A loader
 removes a pill when its `ttlMs` runs out. A notice always comes with `pill: null`, and the loader
 takes the pill down, waiting for the frame to commit, before it applies the patch.
 

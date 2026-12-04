@@ -593,7 +593,26 @@ func TestPillCopy(t *testing.T) {
 	}
 }
 
-// The working pill's accent is the agent's cursor colour in loupe's viewer (web/cursor.js).
+// The working pill's accent is the one loupe set on the transaction; a loupe older than #208 sends
+// none, and liveswap falls back to web/cursor.js's hash.
+func TestTxAccent(t *testing.T) {
+	cases := []struct{ agent, accent, want string }{
+		{"claude", "#3B82F6", "#3B82F6"},
+		{"claude", "#3b82f6", "#3b82f6"},
+		{"claude", "", "#EC4899"},
+		{"claude", "blue", "#EC4899"},
+		{"claude", "#3B82F", "#EC4899"},
+		{"claude", "#3B82FG", "#EC4899"},
+	}
+	for _, c := range cases {
+		p := pillFor(&transaction{ID: "tx", State: "open", Agent: c.agent, Accent: c.accent, ExpiresAt: 10}, 0)
+		if p["accent"] != c.want {
+			t.Errorf("accent %q from agent %q: pill accent %v, want %s", c.accent, c.agent, p["accent"], c.want)
+		}
+	}
+}
+
+// The fallback is the agent's cursor colour in loupe's viewer (web/cursor.js).
 func TestAgentAccent(t *testing.T) {
 	for agent, want := range map[string]string{"claude": "#EC4899", "codex": "#3B82F6", "gemini": "#8B5CF6", "": "#FFB020"} {
 		if got := agentAccent(agent); got != want {
