@@ -242,7 +242,7 @@ func TestRevylRefusesTheRebuild(t *testing.T) {
 	defer g.app(t, patchOK)()
 	waitPolling(t, g)
 	code, out := post(t, g, "revyl:S1")
-	if code != 409 || out["code"] != "needsUpload" || !strings.Contains(out["error"].(string), "revyl build upload") {
+	if code != 409 || out["code"] != "needsUpload" || !strings.Contains(out["error"].(string), "/api/install?target=revyl:") {
 		t.Fatalf("%d %v", code, out)
 	}
 	if got := calls(t, dir); strings.Join(got, " ") != "patch" || len(g.loupe.installs) != 0 || len(g.loupe.inputs) != 0 {
@@ -285,7 +285,7 @@ func TestRevylRefusesTheBootstrap(t *testing.T) {
 	}
 }
 
-// An app built by hand with LIVESWAP_EMBED_LOADER=1 baseline.sh and uploaded hot-swaps in project
+// An app built by hand with LIVESWAP_EMBED_LOADER=1 baseline.sh and installed hot-swaps in project
 // mode: what that run leaves in .build/liveswap passes the bootstrap check.
 func TestRevylHotSwapsTheUploadedBuild(t *testing.T) {
 	src, dir, stub := t.TempDir(), t.TempDir(), t.TempDir()

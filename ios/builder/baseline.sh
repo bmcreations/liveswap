@@ -18,8 +18,8 @@
 # link and runpath go on the command line too, for .app targets only. The app's deployment target
 # must not pass the Revyl runtime's iOS version, LIVESWAP_MAX_IOS (default 27.0); pass
 # IPHONEOS_DEPLOYMENT_TARGET=27.0 among the xcodebuild args if the project's is higher. The .app is
-# also zipped to .build/liveswap/<module>.app.zip, for revyl build upload. It is the build liveswap
-# diffs patches against, so upload this one and no other.
+# also zipped to .build/liveswap/<module>.app.zip, for loupe's /api/install on a revyl
+# target. It is the build liveswap diffs patches against, so install this one and no other.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 if [ $# -lt 3 ]; then
