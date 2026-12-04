@@ -291,49 +291,50 @@ func samePill(a, b map[string]any) bool {
 	return true
 }
 
-// setPill records the pill for the watched target and wakes /next when what it sends changes. A
+// setPill records the pill for st's target and wakes its /next when what it sends changes. A
 // refreshed lease counts, since the loader takes the pill down when its ttlMs runs out.
-func (s *Server) setPill(p map[string]any) {
+func (s *Server) setPill(st *targetLaunch, p map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if samePill(s.pill, p) {
-		s.pill = p
+	if samePill(st.pill, p) {
+		st.pill = p
 		return
 	}
-	s.pill = p
-	if !s.pillHeld {
-		s.bumpPillLocked()
+	st.pill = p
+	if !st.pillHeld {
+		st.bumpPill()
 	}
 }
 
-// holdPill hides the pill from the moment a change goes to the app (a patch published, a relaunch
+// holdPill hides st's pill from the moment a change goes to the app (a patch published, a relaunch
 // started) until the settle screenshots are taken, so they don't show it.
-func (s *Server) holdPill(on bool) {
+func (s *Server) holdPill(st *targetLaunch, on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pillHeld == on {
+	if st.pillHeld == on {
 		return
 	}
-	s.pillHeld = on
-	if s.pill != nil {
-		s.bumpPillLocked()
+	st.pillHeld = on
+	if st.pill != nil {
+		st.bumpPill()
 	}
 }
 
-func (s *Server) bumpPillLocked() {
-	s.pillSeq++
-	close(s.changed)
-	s.changed = make(chan struct{})
+// bumpPill wakes st's /next with a new pillSeq. Under Server.mu.
+func (t *targetLaunch) bumpPill() {
+	t.pillSeq++
+	close(t.changed)
+	t.changed = make(chan struct{})
 }
 
 // pillLocked is the pill /next sends: none while held. A working pill's ttlMs counts from now,
-// to the lease's end.
-func (s *Server) pillLocked() map[string]any {
-	if s.pillHeld || s.pill == nil {
+// to the lease's end. Under Server.mu.
+func (t *targetLaunch) pillLocked() map[string]any {
+	if t.pillHeld || t.pill == nil {
 		return nil
 	}
 	p := map[string]any{}
-	for k, v := range s.pill {
+	for k, v := range t.pill {
 		p[k] = v
 	}
 	if exp, ok := p["expiresAt"].(int64); ok {
@@ -347,32 +348,33 @@ func (s *Server) pillLocked() map[string]any {
 	return p
 }
 
-// watch makes sure a watcher follows target's transaction, replacing one on another target. One
-// watcher serves every loader: liveswap answers /next only for the app of its last launch.
-func (s *Server) watch(target string) {
+// watch makes sure a watcher follows target's transaction for st's app, replacing one on another
+// target. Each launch has its own watcher, so two apps on two targets each show their own pill,
+// and a change to one wakes only its own /next.
+func (s *Server) watch(st *targetLaunch, target string) {
 	if target == "" || s.loupe == nil || s.loupe.base == "" {
 		return
 	}
 	s.mu.Lock()
-	if s.txOff || s.watchTarget == target {
+	if s.txOff || st.watchTarget == target {
 		s.mu.Unlock()
 		return
 	}
-	if s.watchStop != nil {
-		s.watchStop()
+	if st.watchStop != nil {
+		st.watchStop()
 	}
 	ctx, cancel := context.WithCancel(s.stopCtx())
-	s.watchTarget, s.watchStop = target, cancel
-	s.pill = nil
-	s.bumpPillLocked()
+	st.watchTarget, st.watchStop = target, cancel
+	st.pill = nil
+	st.bumpPill()
 	s.mu.Unlock()
-	go s.runWatch(ctx, target)
+	go s.runWatch(ctx, st, target)
 }
 
-// runWatch long-polls loupe for target's transaction and keeps s.pill in step with it. It starts,
+// runWatch long-polls loupe for target's transaction and keeps st.pill in step with it. It starts,
 // and starts again after an error, with a GET without after: loupe's seq survives a restart only as
 // a value that never goes back, so the first read takes whatever seq loupe has.
-func (s *Server) runWatch(ctx context.Context, target string) {
+func (s *Server) runWatch(ctx context.Context, st *targetLaunch, target string) {
 	after := int64(-1)
 	for ctx.Err() == nil {
 		t, seq, err := s.txGet(ctx, target, after)
@@ -384,7 +386,7 @@ func (s *Server) runWatch(ctx context.Context, target string) {
 			// the watcher keeps asking, as the loader keeps polling, until loupe lists it.
 			var se *statusError
 			if errors.As(err, &se) && se.status == http.StatusNotFound {
-				s.setPill(nil)
+				s.setPill(st, nil)
 			}
 			after = -1
 			select {
@@ -393,23 +395,23 @@ func (s *Server) runWatch(ctx context.Context, target string) {
 			}
 			continue
 		}
-		s.setPill(pillFor(t, time.Now().UnixMilli()))
+		s.setPill(st, pillFor(t, time.Now().UnixMilli()))
 		after = seq
 	}
 }
 
-// watchTargetFor is the target a polling loader is for: the one it names (Android), else the
-// last launch's, else the one the watcher already follows.
-func (s *Server) watchTargetFor(target string) string {
+// watchTargetFor is the target a loader polling for st is on: the one it names (Android), else
+// st's launch's, else the one st's watcher already follows.
+func (s *Server) watchTargetFor(st *targetLaunch, target string) string {
 	if target != "" {
 		return target
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lastLaunch.Target != "" {
-		return s.lastLaunch.Target
+	if st.rec.Target != "" {
+		return st.rec.Target
 	}
-	return s.watchTarget
+	return st.watchTarget
 }
 
 // beginShot is the screen /begin found before it opened a transaction: the before shot of the
@@ -435,7 +437,10 @@ func (s *Server) handleBegin(w http.ResponseWriter, r *http.Request) {
 	// The screen before the edit, taken before the pill can appear on it.
 	b, _ := s.loupe.screenshot(target, r.Header)
 	s.mu.Lock()
-	s.begun = &beginShot{target, b, time.Now()}
+	if s.begun == nil {
+		s.begun = map[string]*beginShot{}
+	}
+	s.begun[target] = &beginShot{target, b, time.Now()}
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -458,8 +463,9 @@ func (s *Server) handleBegin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 502, map[string]any{"ok": false, "code": "loupeError", "error": err.Error()})
 		return
 	}
-	s.watch(target)
-	s.setPill(pillFor(t, time.Now().UnixMilli()))
+	st := s.targetEntry(target)
+	s.watch(st, target)
+	s.setPill(st, pillFor(t, time.Now().UnixMilli()))
 	writeJSON(w, 200, map[string]any{"ok": true, "pill": true, "transaction": t})
 }
 
@@ -467,9 +473,9 @@ func (s *Server) handleBegin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) takeBegun(target string) *beginShot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.begun
-	s.begun = nil
-	if b == nil || b.target != target {
+	b := s.begun[target]
+	delete(s.begun, target)
+	if b == nil {
 		return nil
 	}
 	return b
@@ -479,6 +485,7 @@ func (s *Server) takeBegun(target string) *beginShot {
 // runs, closed once on whichever path the apply ends.
 type applyTx struct {
 	s      *Server
+	st     *targetLaunch // the launch whose app shows the pill
 	target string
 	from   http.Header
 	opened chan struct{} // closed once the open was sent, or skipped
@@ -489,8 +496,8 @@ type applyTx struct {
 // openApplyTx opens (or renews) the caller's transaction once shot has run, so the before shot
 // is taken without the pill, and renews it every txRefresh until close. A full build can outlast
 // a lease.
-func (s *Server) openApplyTx(target string, from http.Header, shot func()) *applyTx {
-	tx := &applyTx{s: s, target: target, from: from.Clone(), opened: make(chan struct{}), stop: make(chan struct{})}
+func (s *Server) openApplyTx(st *targetLaunch, target string, from http.Header, shot func()) *applyTx {
+	tx := &applyTx{s: s, st: st, target: target, from: from.Clone(), opened: make(chan struct{}), stop: make(chan struct{})}
 	go func() {
 		shot()
 		if s.txIsOff() {
@@ -501,8 +508,8 @@ func (s *Server) openApplyTx(target string, from http.Header, shot func()) *appl
 		t, err := s.txOpen(ctx, target, tx.from, "")
 		cancel()
 		if err == nil {
-			s.watch(target)
-			s.setPill(pillFor(t, time.Now().UnixMilli()))
+			s.watch(st, target)
+			s.setPill(st, pillFor(t, time.Now().UnixMilli()))
 		}
 		close(tx.opened)
 		if err != nil {
@@ -533,7 +540,7 @@ func (tx *applyTx) setText(text string) {
 	ctx, cancel := context.WithTimeout(tx.s.stopCtx(), 10*time.Second)
 	defer cancel()
 	if t, err := tx.s.txOpen(ctx, tx.target, tx.from, text); err == nil {
-		tx.s.setPill(pillFor(t, time.Now().UnixMilli()))
+		tx.s.setPill(tx.st, pillFor(t, time.Now().UnixMilli()))
 	}
 }
 
@@ -552,7 +559,7 @@ func (tx *applyTx) close(outcome, detail string) {
 	ctx, cancel := context.WithTimeout(tx.s.stopCtx(), 10*time.Second)
 	defer cancel()
 	if t, err := tx.s.txClose(ctx, tx.target, tx.from, outcome, detail); err == nil && t != nil {
-		tx.s.setPill(pillFor(t, time.Now().UnixMilli()))
+		tx.s.setPill(tx.st, pillFor(t, time.Now().UnixMilli()))
 	}
 }
 

@@ -228,7 +228,8 @@ func TestStaleLoaderOnRevyl(t *testing.T) {
 		launch string
 		stale  bool
 	}{{"new", false}, {"old", true}, {"", false}} {
-		s := &Server{launchID: "new", lastLaunch: launchRecord{Platform: "revyl-ios"}}
+		s := &Server{}
+		s.launched("", "new", launchRecord{Platform: "revyl-ios", Package: "com.x"})
 		if got := s.staleLoader(tc.launch, "") != ""; got != tc.stale {
 			t.Errorf("launch %q: stale %v", tc.launch, got)
 		}
@@ -262,7 +263,7 @@ func TestRevylRefusesTheBootstrap(t *testing.T) {
 	t.Setenv("STUB_MACHO", mkfile(t, filepath.Join(stub, "Porchlight"), string(machO(hostCPU(), [16]byte{0xb0, 0x07}))))
 
 	g := newProjectRig(t, src)
-	g.s.newLaunch()
+	g.s.relaunch()
 	g.s.recordLaunch(launchSpecRequest{Target: "revyl:S1", Platform: "revyl-ios", Package: "com.example.porchlight"})
 	report(g, `{"event":"baseline","ok":true,"uuids":["00000000-0000-0000-0000-000000000001"]}`)
 	stop := g.app(t, patchOK)
@@ -310,7 +311,7 @@ func TestRevylHotSwapsTheUploadedBuild(t *testing.T) {
 	mkfile(t, filepath.Join(app, "Frameworks", "liveswap_loader.dylib"), "loader")
 
 	g := newProjectRig(t, src)
-	g.s.newLaunch()
+	g.s.relaunch()
 	g.s.recordLaunch(launchSpecRequest{Target: "revyl:S1", Platform: "revyl-ios", Package: "com.example.porchlight"})
 	report(g, `{"event":"baseline","ok":true,"uuids":["`+uuidString(exe)+`","`+uuidString(dylib)+`"]}`)
 	stop := g.app(t, patchOK)

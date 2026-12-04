@@ -52,8 +52,13 @@
 - `/begin`'s before-shot is kept until the next `/apply` on that target. After a long edit, the
   screen may have changed for another reason, so `changed` can be noisy; `beforeShot.ageMs` says
   how old the shot was.
-- liveswap follows one target's transaction: the last one launched, begun or applied. A second
-  device under the same liveswap shows no pill.
+- liveswap keeps a launch, and a pill, per target, but two devices at once have run only in
+  tests. Two targets that run the same project share its builder and baseline: on iOS an apply to
+  one can bootstrap a new baseline, and the next apply to the other then bootstraps again. An app
+  whose loader sends no launch id or target is taken for the newest launch's app. Applies alternating
+  between two different projects re-resolve the project each time, and on Android stop the other
+  project's warm compiler. One apply runs at a time across all targets, and `POST /publish` goes
+  to the newest launch's app.
 
 - A relaunch drops the patches the old process had. On iOS the next apply carries them all again,
   since each patch is built against the baseline. On Android it does too when the builder has the
@@ -63,7 +68,7 @@
 - An app that loupe launched without liveswap (`-with none`, `"with": []`, or a launch outside
   loupe) still needs `attach.sh`, and again after
   each relaunch. The rebuild fallback can't relaunch such an app: with no launch recorded, a
-  refused edit answers 409 `noLaunch`.
+  refused edit answers 409 `noLaunch`, and so does one on a target with no launch.
 - The rebuild fallback has run on one simulator, one emulator, one Android phone (the Seeker
   above) and one Firebase Pixel 10, with incremental builds of the two test apps in "[Rebuild fallback](notes/rebuild-fallback.md)". A patch the Android app rejects (409 `needsRebuild`) doesn't
   fall back. The Android builder doesn't refuse a class's first initializer, such as a file's first

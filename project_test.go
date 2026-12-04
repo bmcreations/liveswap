@@ -471,7 +471,7 @@ func TestBootstrapReason(t *testing.T) {
 	base := baselineDir(p)
 	expect := func(want string) {
 		t.Helper()
-		got := s.bootstrapReason(p)
+		got := s.bootstrapReason(s.newest(), p)
 		if want == "" && got != "" || want != "" && !strings.Contains(got, want) {
 			t.Fatalf("reason %q, want %q", got, want)
 		}
@@ -495,16 +495,17 @@ func TestBootstrapReason(t *testing.T) {
 	expect("has not said which build")
 
 	// Xcode's Debug stub can be the same across builds; the debug dylib holds the code.
-	s.uuids = []string{uuidString(exe)}
+	st := s.newest()
+	st.uuids = []string{uuidString(exe)}
 	expect("not liveswap's build")
-	s.uuids = []string{uuidString(exe), uuidString(dylib), "OTHER"}
+	st.uuids = []string{uuidString(exe), uuidString(dylib), "OTHER"}
 	expect("")
 
 	// A launch taken as liveswap's build stays so until the next launch.
-	s.uuids, s.launchID = []string{"OTHER"}, "L1"
-	s.trustLaunch()
+	st.uuids, st.id = []string{"OTHER"}, "L1"
+	s.trustLaunch(st)
 	expect("")
-	s.launchID = "L2"
+	st.id = "L2"
 	expect("not liveswap's build")
 }
 
@@ -611,7 +612,7 @@ func TestApplyToAnotherTargetThanTheLaunchIsRefused(t *testing.T) {
 	g := newProjectRig(t, t.TempDir())
 	g.s.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.app", UDID: "A"})
 	code, out := applyTo(t, g, "target=ios:PHONE&project="+url.QueryEscape(t.TempDir()), nil)
-	if code != 409 || out["code"] != "noLaunch" || out["launchedOn"] != "sim:A" || !strings.Contains(out["error"].(string), "ios:PHONE") {
+	if code != 409 || out["code"] != "noLaunch" || fmt.Sprint(out["launchedOn"]) != "[sim:A]" || !strings.Contains(out["error"].(string), "ios:PHONE") {
 		t.Fatalf("%d %v", code, out)
 	}
 }
@@ -667,7 +668,7 @@ func TestFirstIOSApplyBootstrapsThenHotSwaps(t *testing.T) {
 	t.Setenv("STUB_MACHO", mkfile(t, filepath.Join(stub, "Porchlight"), string(machO(hostCPU(), built))))
 
 	g := newProjectRig(t, src)
-	g.s.newLaunch()
+	g.s.relaunch()
 	g.s.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.porchlight"})
 	// The app on the simulator is Xcode's build: its loader reports a UUID liveswap didn't build.
 	report(g, `{"event":"baseline","ok":true,"uuids":["00000000-0000-0000-0000-000000000001"]}`)
@@ -730,7 +731,7 @@ func TestFirstIOSApplyBootstrapsThenHotSwaps(t *testing.T) {
 	}
 
 	// The app installed from Xcode again: a new launch whose UUIDs aren't liveswap's build.
-	g.s.newLaunch()
+	g.s.relaunch()
 	report(g, `{"event":"baseline","ok":true,"uuids":["00000000-0000-0000-0000-000000000002"]}`)
 	code, out = applyTo(t, g, q, nil)
 	if code != 200 || out["fallback"] != "bootstrap" || !strings.Contains(out["reason"].(string), "not liveswap's build") {
@@ -790,7 +791,7 @@ func TestProxySecretAuthorizes(t *testing.T) {
 
 func TestDeclinedLaunchKeepsTheLaunchRecord(t *testing.T) {
 	g := newRig(t, writeBuilder(t, okBuild))
-	g.s.newLaunch()
+	g.s.newLaunch("avd:P")
 	id := g.s.currentLaunch()
 	g.s.recordLaunch(launchSpecRequest{Target: "avd:P", Platform: "android", Package: "com.example.app"})
 
@@ -818,7 +819,7 @@ func TestDeclinedLaunchKeepsTheLaunchRecord(t *testing.T) {
 
 func TestLoaderFlagsSurviveARestartForTheirLaunch(t *testing.T) {
 	g := newRig(t, writeBuilder(t, okBuild))
-	g.s.newLaunch()
+	g.s.newLaunch("sim:A")
 	g.s.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.app"})
 	report(g, `{"event":"baseline","ok":true,"weakCheck":true,"tokens":true,"uuids":["U1"]}`)
 
@@ -830,14 +831,14 @@ func TestLoaderFlagsSurviveARestartForTheirLaunch(t *testing.T) {
 		return s
 	}
 	s2 := restart()
-	if !s2.loaderChecksWeak() || !s2.loaderReadsTokens() || !slices.Equal(s2.uuids, []string{"U1"}) {
-		t.Fatalf("after a restart: weakCheck %v tokens %v uuids %v", s2.loaderChecksWeak(), s2.loaderReadsTokens(), s2.uuids)
+	if !s2.loaderChecksWeak() || !s2.loaderReadsTokens() || !slices.Equal(s2.newest().uuids, []string{"U1"}) {
+		t.Fatalf("after a restart: weakCheck %v tokens %v uuids %v", s2.loaderChecksWeak(), s2.loaderReadsTokens(), s2.newest().uuids)
 	}
 	// Another launch's process has said nothing yet.
 	time.Sleep(time.Millisecond) // launch ids are nanosecond times
-	s2.newLaunch()
+	s2.newLaunch("sim:A")
 	s2.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.app"})
-	if s3 := restart(); s3.loaderChecksWeak() || s3.loaderReadsTokens() || len(s3.uuids) != 0 {
+	if s3 := restart(); s3.loaderChecksWeak() || s3.loaderReadsTokens() || len(s3.newest().uuids) != 0 {
 		t.Fatalf("a new launch kept the last one's flags")
 	}
 }

@@ -11,7 +11,7 @@
 //       call Liveswap.start(application, <url>, <id>). The runtime polls <url> on its own thread
 //       and redefines each patch through this agent's jvmtiEnv, which the agent keeps for it. <id>
 //       is the loupe target the app was launched on; the runtime sends it to the server, which
-//       turns away an app attached on another device than the last launch's.
+//       turns away an app attached on a device it has no launch for.
 //   class=<JNI signature>,dex=<path>
 //       Redefine the one loaded class <signature> (e.g. Lcom/example/Foo;) from the dex at
 //       <path>, log the jvmtiError and keep nothing. The proof from step 1.

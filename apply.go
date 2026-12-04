@@ -26,28 +26,28 @@ type buildResult struct {
 
 // runBuild spawns the project's build command and reads the notice from the
 // last line of its stdout.
-func (s *Server) runBuild(ctx context.Context, seq int64, env ...string) (*buildResult, error) {
-	sp, ok := s.currentSpec()
+func (s *Server) runBuild(ctx context.Context, st *targetLaunch, seq int64, env ...string) (*buildResult, error) {
+	sp, ok := s.currentSpec(st)
 	if !ok {
 		return &buildResult{}, errNoSpec
 	}
 	env = append([]string{"LIVESWAP_SEQ=" + strconv.FormatInt(seq, 10)}, env...)
 	// A patch for a phone is signed as the app is, or it doesn't load.
 	if p := s.currentProject(); p != nil && p.ios != nil && p.ios.sdk() == "iphoneos" {
-		l, _ := s.launchRecorded()
-		id, err := s.deviceIdentity(p, l.Team)
+		id, err := s.deviceIdentity(p, s.record(st).Team)
 		if err != nil {
 			return &buildResult{}, fmt.Errorf("signing the patch for the phone: %w", err)
 		}
 		env = append(env, "LIVESWAP_IDENTITY="+id)
 	}
-	return s.execBuild(ctx, sp, s.cfg.BuildTimeout, env...)
+	return s.execBuild(ctx, sp, st, s.cfg.BuildTimeout, env...)
 }
 
 // execBuild runs sp's command with env added and reads the JSON object
 // on the last line of its stdout. A build that refuses the edit (RefusedExit and a
-// "refused" list) returns a *refusedError. The caller holds buildMu.
-func (s *Server) execBuild(ctx context.Context, sp buildSpec, timeout time.Duration, env ...string) (*buildResult, error) {
+// "refused" list) returns a *refusedError. st is the launch the build is for; its app's loader
+// decides LIVESWAP_LAUNCH, LIVESWAP_APPLIED and the loader flags. The caller holds buildMu.
+func (s *Server) execBuild(ctx context.Context, sp buildSpec, st *targetLaunch, timeout time.Duration, env ...string) (*buildResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// Stopping liveswap kills the build's process group, as a timeout does.
@@ -56,19 +56,25 @@ func (s *Server) execBuild(ctx context.Context, sp buildSpec, timeout time.Durat
 	cmd.Dir = sp.Dir
 	// LIVESWAP_APPLIED is the last seq the app confirmed: a builder keeps what later builds changed
 	// in its next patch, since the app may never have loaded them.
+	s.mu.Lock()
+	if st == nil {
+		st = s.newestLocked()
+	}
+	id, applied, weak, tokens := st.id, st.applied, st.weakCheck, st.tokens
+	s.mu.Unlock()
 	cmd.Env = append(append(append(os.Environ(), sp.Env...), env...), "LIVESWAP_PATCHES="+s.patchesDir,
-		"LIVESWAP_APPLIED="+strconv.FormatInt(s.appliedSeq(), 10))
-	if id := s.currentLaunch(); id != "" {
+		"LIVESWAP_APPLIED="+strconv.FormatInt(applied, 10))
+	if id != "" {
 		cmd.Env = append(cmd.Env, "LIVESWAP_LAUNCH="+id)
 	}
 	// The app's loader looks up a patch's weak symbols before dlopen (its baseline said
 	// weakCheck), so the builder can leave them for it.
-	if s.loaderChecksWeak() {
+	if weak {
 		cmd.Env = append(cmd.Env, "LIVESWAP_WEAKCHECK=1")
 	}
 	// The app's loader has liveswap_token_read (its baseline said tokens), so a patch's view bodies
 	// can read a redraw token and the loader redraws only the views whose code changed.
-	if s.loaderReadsTokens() {
+	if tokens {
 		cmd.Env = append(cmd.Env, "LIVESWAP_TOKENS=1")
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -130,6 +136,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.applyMu.Unlock()
 	start := time.Now()
+	// The launch on this target: its app, its loader's flags and its pill. A launch on another
+	// target during the apply doesn't change it.
+	st := s.targetEntry(target)
 	// Every answer goes through reply, so each apply, failed or not, leaves one row in
 	// applies.jsonl with where its time went.
 	var prewarmWaitMs int64
@@ -137,7 +146,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// The apply's loupe transaction, which the app shows as the edit pill. Every way out closes it
 	// and lets the pill show again; a request dropped before it replies closes it as an error.
 	var tx *applyTx
-	defer s.holdPill(false)
+	defer s.holdPill(st, false)
 	defer func() { tx.close("error", "cancelled") }()
 	reply := func(code int, m map[string]any) {
 		if _, ok := m["totalMs"]; !ok {
@@ -151,13 +160,13 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 				// Refused before the apply opened its own: close the one /begin opened.
 				ctx, cancel := context.WithTimeout(s.stopCtx(), 10*time.Second)
 				if t, err := s.txClose(ctx, target, r.Header, "error", code); err == nil && t != nil {
-					s.setPill(pillFor(t, time.Now().UnixMilli()))
+					s.setPill(st, pillFor(t, time.Now().UnixMilli()))
 				}
 				cancel()
 			}
 			tx.close("error", code)
 		}
-		s.holdPill(false)
+		s.holdPill(st, false)
 		if _, ok := m["project"]; !ok && proj != nil {
 			m["project"] = proj.answer()
 		}
@@ -173,14 +182,14 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	fallback := s.cfg.Fallback && r.URL.Query().Get("fallback") != "0"
 	// Without -build-cmd the apply names the project, and the launch record says which app in it.
 	if s.cfg.BuildCmd == "" {
-		p, rerr := s.useProject(r)
+		p, rerr := s.useProject(st, r)
 		if rerr != nil {
 			reply(rerr.status, rerr.answer())
 			return
 		}
 		proj = p
 	}
-	if s.rebuildPending() {
+	if s.rebuildPendingOn(st) {
 		// The last fallback's build is the builder's baseline, but its app never reported: a patch
 		// diffed against it may not match what the device runs.
 		if !fallback {
@@ -188,7 +197,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 				"error": "the last rebuild was not installed and launched; apply with the fallback on to finish it, or install and launch the app by hand and restart liveswap"})
 			return
 		}
-	} else if !s.polling() {
+	} else if !s.pollingOn(st) {
 		// Before the build: a build for an app that is not listening is wasted.
 		reply(409, map[string]any{"ok": false, "code": "appNotPolling",
 			"error": fmt.Sprintf("the app has not polled /next in the last %s; launch the debug build with its liveswap base pointing at this server", s.cfg.PollWindow)})
@@ -207,7 +216,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// on this target already took one, before its own pill.
 	before := make(chan shot, 1)
 	begun := s.takeBegun(target)
-	tx = s.openApplyTx(target, r.Header, func() {
+	tx = s.openApplyTx(st, target, r.Header, func() {
 		if begun != nil {
 			before <- shot{begun.b, begun.at}
 			return
@@ -230,7 +239,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		if sh.err == nil {
 			tx.close("done", doneDetail(resp, time.Since(start)))
 		}
-		s.holdPill(false)
+		s.holdPill(st, false)
 		if begun != nil {
 			resp["beforeShot"] = map[string]any{"from": "begin", "ageMs": time.Since(begun.at).Milliseconds()}
 		}
@@ -301,7 +310,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	rebuild := func(seq, buildMs int64, why *refusedError) {
 		tx.setText(rebuildText(r.Header))
 		sent := time.Now()
-		code, m := s.rebuild(target, r.Header, why)
+		code, m := s.rebuild(st, target, r.Header, why)
 		m["target"], m["seq"] = target, seq
 		if why != nil {
 			m["buildMs"] = buildMs
@@ -312,7 +321,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		finish(m, seq, sent)
 	}
-	if s.rebuildPending() {
+	if s.rebuildPendingOn(st) {
 		rebuild(s.nextSeq(), 0, nil)
 		return
 	}
@@ -320,8 +329,8 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// against: the bootstrap builds it with liveswap's flags, edit included, installs it and
 	// relaunches it, as the fallback does.
 	if proj != nil && proj.ios != nil {
-		if why := s.bootstrapReason(proj); why != "" {
-			l, _ := s.launchRecorded()
+		if why := s.bootstrapReason(st, proj); why != "" {
+			l := s.record(st)
 			if l.Platform == "revyl-ios" {
 				reply(409, map[string]any{"ok": false, "code": "needsUpload", "fallback": "bootstrap", "reason": why,
 					"error": why + "; liveswap would have to build, install and relaunch it, and " + s.revylUploadMsg()})
@@ -338,17 +347,17 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 			}
 			tx.setText(rebuildText(r.Header))
 			seq, sent := s.nextSeq(), time.Now()
-			code, m := s.fullBuild(target, r.Header, nil, "bootstrap")
+			code, m := s.fullBuild(st, target, r.Header, nil, "bootstrap")
 			m["target"], m["seq"], m["reason"] = target, seq, why
 			if code != 200 {
 				reply(code, m)
 				return
 			}
-			if again := s.bootstrapReason(proj); again != "" {
+			if again := s.bootstrapReason(st, proj); again != "" {
 				// Not expected: the relaunched app should be the build just installed. Trust it for
 				// this launch rather than bootstrap on every apply.
 				m["warning"] = "after the bootstrap, " + again + "; liveswap takes the running app as its build until the next launch"
-				s.trustLaunch()
+				s.trustLaunch(st)
 			}
 			finish(m, seq, sent)
 			return
@@ -372,7 +381,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		prewarmWaitMs += time.Since(waitStart).Milliseconds()
 		buildStart := time.Now()
 		a := &attempt{seq: s.nextSeq()}
-		br, err := s.runBuild(r.Context(), a.seq, env...)
+		br, err := s.runBuild(r.Context(), st, a.seq, env...)
 		s.buildMu.Unlock()
 		a.br, a.buildMs = br, time.Since(buildStart).Milliseconds()
 		if err != nil {
@@ -392,12 +401,12 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		br.notice["seq"] = float64(a.seq)
 		// The loader takes the pill down before it applies the patch, so its report, and the
 		// settle shots after it, come after the pill is off the screen.
-		s.holdPill(true)
-		s.publish(br.notice)
+		s.holdPill(st, true)
+		s.publishTo(st, br.notice)
 		a.published = time.Now()
-		if l, _ := s.launchRecorded(); l.Platform == "ios-device" {
+		if s.record(st).Platform == "ios-device" {
 			// A phone reads the notice from its container, not from /next.
-			if err := s.pushPatch(r.Context(), l, br.notice, r.Header); err != nil {
+			if err := s.pushPatch(r.Context(), st, br.notice, r.Header); err != nil {
 				reply(502, map[string]any{"ok": false, "code": "deviceWriteFailed", "seq": a.seq, "buildMs": a.buildMs, "error": err.Error()})
 				return nil, false
 			}

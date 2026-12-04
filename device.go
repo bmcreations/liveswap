@@ -100,7 +100,10 @@ func (c *loupeClient) auth(req *http.Request, from http.Header) {
 // pushPatch hands a published notice to the app on a physical iPhone: the patch first, then the
 // notice, so the loader never sees a notice whose patch has not started arriving. The loader also
 // waits until the patch file has the notice's bytes.
-func (s *Server) pushPatch(ctx context.Context, l launchRecord, notice map[string]any, from http.Header) error {
+func (s *Server) pushPatch(ctx context.Context, st *targetLaunch, notice map[string]any, from http.Header) error {
+	s.mu.Lock()
+	l, launch := st.rec, st.id
+	s.mu.Unlock()
 	name, _ := notice["name"].(string)
 	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
 		return fmt.Errorf("the build's notice names no patch file (name %q)", name)
@@ -114,7 +117,7 @@ func (s *Server) pushPatch(ctx context.Context, l launchRecord, notice map[strin
 		n[k] = v
 	}
 	n["bytes"] = len(patch)
-	n["launch"] = s.currentLaunch()
+	n["launch"] = launch
 	body, err := json.Marshal(n)
 	if err != nil {
 		return err
@@ -156,15 +159,17 @@ func newReports(buf []byte, off int) (lines [][]byte, next int) {
 	return lines, off + end + 1
 }
 
-// startReportPump reads the app's reports for launch from its container until the next launch,
-// and marks the app as polling while it answers: the device has no /next to count.
-func (s *Server) startReportPump(l launchRecord, launch string) {
+// startReportPump reads the reports of st's current launch from the app's container until the next
+// launch on that phone, and marks the app as polling while it answers: the device has no /next to
+// count.
+func (s *Server) startReportPump(st *targetLaunch) {
 	ctx, cancel := context.WithCancel(s.stopCtx())
 	s.mu.Lock()
-	if s.pumpStop != nil {
-		s.pumpStop()
+	if st.pumpStop != nil {
+		st.pumpStop()
 	}
-	s.pumpStop = cancel
+	st.pumpStop = cancel
+	l, launch := st.rec, st.id
 	s.mu.Unlock()
 	fast := s.cfg.DevicePoll
 	if fast <= 0 {
@@ -194,19 +199,19 @@ func (s *Server) startReportPump(l launchRecord, launch string) {
 					if ev, _ := rec["event"].(string); ev == "baseline" {
 						alive = true
 					}
-					s.ingestReport(rec)
+					s.ingestReport(st, rec)
 				}
 				if alive {
 					// The loader started in this launch: count each read as a poll.
 					s.mu.Lock()
-					s.lastPoll = time.Now()
-					s.pollStarted = s.lastPoll
+					st.lastPoll = time.Now()
+					st.pollStarted = st.lastPoll
 					s.mu.Unlock()
 				}
 			}
 			wait := fast
 			s.mu.Lock()
-			if alive && len(s.waiters) == 0 && s.startWaiter == nil {
+			if alive && len(s.waiters) == 0 && st.startWaiter == nil {
 				wait = time.Second
 			}
 			s.mu.Unlock()

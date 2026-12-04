@@ -11,8 +11,9 @@ how one apply moves through them, [limits.md](limits.md) lists what hasn't run, 
 | `GET /seq` | no | The app reads the sequence number before its first `/next` poll |
 | `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH`; the Android runtime adds `&target=`, the loupe target it was launched on. Both add `&pill=` to get the [edit pill](#the-edit-pill) |
 | `GET /patches/<name>` | no | The app downloads the patch files; also lists the directory |
-| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch`, the Android runtime `target` |
+| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch`, the Android runtime `target`. A start report adds `pill`, true when the app draws the [edit pill](#the-edit-pill) |
 | `GET /healthz` | no | Health check; returns only `ok` and `polling` |
+| `GET /status` | no | Whether a target has a liveswap launch and an app that draws the pill; see [below](#get-statustargetloupe-target-id) |
 | `POST /launch-spec` | no | Loupe asks how to launch an app that names the extension in `"with"` |
 | `POST /begin` | yes | Show the edit pill before an edit and take the before-shot; see [below](#post-begintargetloupe-target-id) |
 | `POST /apply` | yes | Build a patch, publish it and answer with the settled screen; see [below](#post-applytargetloupe-target-id) |
@@ -113,8 +114,8 @@ passes both from the shell that ran `loupe ext add`.
 
 With no `-build-cmd`, `/apply` takes the app's directory from `?project=`, or from the
 `X-Loupe-Cwd` header that `loupe ext call` sends when `project` is absent. The directory can be
-the repo root: liveswap searches it for the platform of the app it last launched, and matches the
-launched package against each candidate.
+the repo root: liveswap searches it for the platform of the app launched on the apply's `target`, and matches
+that package against each candidate.
 
 | Platform | What liveswap finds | How |
 | --- | --- | --- |
@@ -305,24 +306,26 @@ directly. `/patches/` lists its directory too and stays open because the app has
 
 `/seq`, `/next`, `/patches/` and `/report` take no token: the app polls them and sends none.
 
-Only the app from the last launch gets patches. A `/next` poll or `/report` that sends a `launch`
-other than the current one is from an app left running from an earlier launch, such as one still
-open on a simulator after a launch on a phone: the poll is held for its 30 s and answers 204, and
-the report goes to the report log marked `ignored` without answering any apply. An app that sends
-no `launch` (an older loader, one started by hand, Android) is turned away only while the last
-launch is on a physical iPhone, which never polls over HTTP. The Android runtime sends the loupe
-`target` it was launched on instead, and one from a target other than the last launch's is turned
-away the same way, such as an app left open on an emulator after a launch on a phone. Loupe asks
-for a launch spec even when the agent is already attached, which starts a new launch, so Android
-can't be matched on `launch`. A runtime started by hand, or launched on a target whose id loupe
-wouldn't accept as an option value, sends no `target` and isn't turned away.
+liveswap keeps one launch per target: the app, its platform and a launch id. A launch on one
+target replaces that target's launch and leaves every other target's alone, so an app launched on
+one simulator keeps getting patches after a launch on another. Each launch's app gets only the
+patches applied to its target. A `/next` poll or `/report` that sends a `launch` other than the
+current one on any target is from an app left running from an earlier launch: the poll is held for
+its 30 s and answers 204, and the report goes to the report log marked `ignored` without answering
+any apply. The Android runtime sends the loupe `target` it was launched on instead, and one from a
+target with no launch is turned away the same way. Loupe asks for a launch spec even when the agent
+is already attached, which starts a new launch, so Android can't be matched on `launch`. An app
+that sends neither (an older loader, one started by hand, a runtime launched on a target whose id
+loupe wouldn't accept as an option value) is taken for the newest launch's app, and is turned away
+while that launch is on a physical iPhone, which never polls over HTTP.
 `/healthz` takes none either because it is a health check; it returns only `ok` and `polling`.
+`/status` takes none for the same reason; it answers two booleans about one target.
 `POST /launch-spec` takes none because loupe calls it without credentials. It builds the loader or
 agent for the target it names, at most once per key, and answers file paths, so any local process
 can make it build. It answers 204 for an app it has nothing for, such as an iOS `com.apple.*`
 system app, an app on a physical iPhone (`ios-device`) when liveswap runs with `-ios-device=false`,
 or an app on a Revyl simulator (`revyl-ios`) with `-revyl=false`, and loupe launches that app without it. A declined launch leaves liveswap's record of
-the last launched app alone.
+the app launched on that target alone.
 
 ```sh
 curl -X POST "http://127.0.0.1:18492/apply?target=<id>" \
@@ -371,7 +374,7 @@ its own. The extension has no claim logic. One apply runs at a time.
 | 409 | `appNotPolling` | No `/next` poll in `-poll-window`; the build was not run |
 | 409 | `busy` | Another apply is running |
 | 409 | `needsRebuild` | The app reported `ok:false`; `error` and `report` carry its reason |
-| 409 | `noLaunch` | The builder refused the edit and no launch through loupe has named this extension, so there is no package to relaunch |
+| 409 | `noLaunch` | The builder refused the edit, or `project` mode needs the app's platform, and no launch through loupe on `target` has named this extension. When other targets have one, `launchedOn` lists them |
 | 409 | `rebuildPending` | With the fallback off: the last fallback built the app but didn't finish installing or launching it |
 | 422 | `buildFailed` | `output` has the compiler output; nothing was published. With the fallback off, a refused edit lands here too, with `refused` |
 | 422 | `rebuildFailed` | The fallback's full build failed; `output` has its output, and the app and the baseline are unchanged |
@@ -448,6 +451,27 @@ or another `/begin` replaces it.
 
 `/begin` is optional. An `/apply` without one takes its own before-shot, then opens the
 transaction itself, so the pill shows for the build and the settle.
+
+## `GET /status?target=<loupe target id>`
+
+What liveswap knows about one target, for loupe to decide whether its own edit pill would draw
+over liveswap's. No token. Always 200:
+
+```json
+{"ok": true, "attached": true, "pill": true}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `attached` | The target has a launch through loupe with liveswap |
+| `pill` | The app from that launch said in its start report that it draws the [edit pill](#the-edit-pill) |
+
+`pill` is false until the app's loader or runtime sends its start report after a launch, and stays
+false for a loader from before the pill, which doesn't say. It is false on a physical iPhone, whose
+loader reads patches from a folder and draws no pill, and on Android before 10 (API 29), where the
+runtime doesn't draw it. A relaunch through loupe that finds the Android runtime already attached
+keeps the running app's answer. A target liveswap has no launch for, or no `target`, answers
+`attached` and `pill` false.
 
 ## The edit pill
 

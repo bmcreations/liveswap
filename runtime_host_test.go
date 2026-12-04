@@ -409,11 +409,11 @@ func TestRuntimeShowsThePill(t *testing.T) {
 	out.waitLine(t, "PILL working ", 1) // its ttlMs is a 90 s lease less what has passed, so not fixed
 
 	// /apply holds the pill from publish until settle.
-	g.s.holdPill(true)
+	g.s.holdPill(g.s.newest(), true)
 	seq := g.s.nextSeq()
 	g.s.publish(map[string]any{"seq": float64(seq), "classes": []any{map[string]any{"name": "A", "file": "a.dex"}}})
 	out.waitLine(t, "APPLY", 1)
-	g.s.holdPill(false)
+	g.s.holdPill(g.s.newest(), false)
 	out.waitLine(t, "PILL working", 2)
 
 	ftx.del("claude", "s1", "done", "0.4 s")

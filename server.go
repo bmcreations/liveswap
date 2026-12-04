@@ -70,29 +70,17 @@ type Server struct {
 	prewarmAgain bool          // another launch came in during the running prewarm
 	prewarmLog   *os.File      // prewarm.jsonl, one row per prewarm
 
-	mu        sync.Mutex
-	counter   int64          // last seq handed out; seeded from Unix time
-	launchID  string         // set on each /launch-spec answer; builds get it as LIVESWAP_LAUNCH
-	applied   int64          // highest seq the app reported applied; builds get it as LIVESWAP_APPLIED
-	weakCheck bool           // the app's last baseline said its loader checks weak symbols
-	tokens    bool           // the app's last baseline said its loader has the redraw token read
-	latest    map[string]any // the current notice; {"seq":0} until the first publish
-	changed   chan struct{}  // closed and replaced on each publish
-	inflight  int            // /next requests currently waiting
-	lastPoll  time.Time      // when a /next last started or ended
-	waiters   map[int64]chan map[string]any
+	mu      sync.Mutex
+	counter int64 // last seq handed out; seeded from Unix time
+	waiters map[int64]chan map[string]any
+	// launches holds each target's last launch, its loader's flags, notice, polls and pill
+	// (targets.go). recent is the target of the newest launch.
+	launches  map[string]*targetLaunch
+	recent    string
 	reportLog *os.File
 	applyLog  *os.File // applies.jsonl, one row per /apply
 
-	lastLaunch  launchRecord        // the last /launch-spec request; the fallback repeats it
-	pending     bool                // a fallback's build replaced the baseline but its app has not reported
-	startWaiter chan map[string]any // the fallback waiting for a start report
-	pollStarted time.Time           // when the latest /next began, or a phone's reports were last read
-	pumpStop    context.CancelFunc  // stops reading the reports of the last launch on a phone
-
-	proj      *project // project mode: what the last /apply's project resolved to; nil before one
-	uuids     []string // the LC_UUIDs of the app's own images, from its last baseline report (iOS)
-	uuidTrust string   // a launch whose app is taken as liveswap's build though its UUIDs differ (see bootstrapIOS)
+	proj *project // project mode: what the last /apply's project resolved to; nil before one
 
 	iosMu    sync.Mutex
 	iosCache map[string]*iosApp // project dir + bundle id -> the Xcode project and scheme that build it
@@ -102,13 +90,8 @@ type Server struct {
 	tunnel net.Listener // the tunnel listener with -revyl; nil when off
 
 	// The edit pill (pill.go), under mu.
-	txOff       bool               // loupe answered 404 on /api/transactions: no pill for this run
-	pill        map[string]any     // what the loader should show for the watched target; nil for none
-	pillSeq     int64              // advanced each time what /next sends as the pill changes
-	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends
-	watchTarget string             // the target whose transaction the watcher follows
-	watchStop   context.CancelFunc // stops that watcher
-	begun       *beginShot         // /begin's before shot, for the next /apply on its target
+	txOff bool                  // loupe answered 404 on /api/transactions: no pill for this run
+	begun map[string]*beginShot // /begin's before shot per target, for the next /apply on it
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -117,10 +100,8 @@ func NewServer(cfg Config) (*Server, error) {
 		patchesDir: filepath.Join(cfg.DataDir, "patches"),
 		shotsDir:   filepath.Join(cfg.DataDir, "shots"),
 		counter:    time.Now().Unix(),
-		latest:     map[string]any{"seq": float64(0)},
-		changed:    make(chan struct{}),
-		pillSeq:    time.Now().UnixMilli(), // above any seq a loader kept from an earlier run
 		waiters:    map[int64]chan map[string]any{},
+		launches:   map[string]*targetLaunch{},
 		holder:     newToolHolder(),
 	}
 	s.stop, s.halt = context.WithCancel(context.Background())
@@ -153,10 +134,19 @@ func NewServer(cfg Config) (*Server, error) {
 	if s.cfg.RelaunchTimeout <= 0 {
 		s.cfg.RelaunchTimeout = 2 * time.Minute
 	}
-	s.loadLaunch()
-	s.loadLoader()
-	if l, ok := s.launchRecorded(); ok && l.Platform == "ios-device" && cfg.IOSDevice {
-		s.startReportPump(l, s.currentLaunch())
+	s.mu.Lock()
+	s.loadLaunches()
+	var phones []*targetLaunch
+	for _, e := range s.launches {
+		if e.rec.Platform == "ios-device" {
+			phones = append(phones, e)
+		}
+	}
+	s.mu.Unlock()
+	if cfg.IOSDevice {
+		for _, e := range phones {
+			s.startReportPump(e)
+		}
 	}
 	if cfg.Revyl {
 		// Loopback only: loupe's `revyl device tunnel` carries the port to the cloud simulator.
@@ -207,6 +197,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /launch-spec", s.handleLaunchSpec)
 	mux.HandleFunc("POST /apply", s.requireToken(s.handleApply))
 	mux.HandleFunc("POST /begin", s.requireToken(s.handleBegin))
+	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "polling": s.polling()})
 	})
@@ -293,9 +284,10 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	havePill, _ := strconv.ParseInt(pillParam, 10, 64)
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
-	if s.staleLoader(launch, target) != "" {
+	st, why := s.loaderEntry(launch, target)
+	if why != "" {
 		// Held for the whole long poll, so the app polls again in 30 s rather than at once, and
-		// left out of polling(): it is not the app the next apply is for.
+		// left out of polling(): it is not an app any apply is for.
 		select {
 		case <-deadline.C:
 			w.WriteHeader(204)
@@ -304,27 +296,37 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	s.inflight++
-	s.lastPoll = time.Now()
-	s.pollStarted = s.lastPoll
+	st.inflight++
+	st.lastPoll = time.Now()
+	st.pollStarted = st.lastPoll
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		s.inflight--
-		s.lastPoll = time.Now()
+		st.inflight--
+		st.lastPoll = time.Now()
 		s.mu.Unlock()
 	}()
 	if wantPill {
-		s.watch(s.watchTargetFor(target))
+		s.watch(st, s.watchTargetFor(st, target))
 	}
 	for {
 		s.mu.Lock()
-		n, ch := s.latest, s.changed
-		pill, pillSeq := s.pillLocked(), s.pillSeq
+		n, ch := st.latest, st.changed
+		pill, pillSeq := st.pillLocked(), st.pillSeq
 		s.mu.Unlock()
 		newNotice := noticeSeq(n) > after
 		newPill := wantPill && pillSeq != havePill
-		if (newNotice || newPill) && s.staleLoader(launch, target) == "" {
+		if newNotice || newPill {
+			// A relaunch on this target since the poll began makes it an earlier process: it gets
+			// nothing, as a stale loader doesn't.
+			if cur, why := s.loaderEntry(launch, target); why != "" || cur != st {
+				select {
+				case <-deadline.C:
+					w.WriteHeader(204)
+				case <-r.Context().Done():
+				}
+				return
+			}
 			if !wantPill {
 				writeJSON(w, 200, n)
 				return
@@ -349,24 +351,48 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// polling reports whether an app is waiting on /next, or was a moment ago.
-// The app's long poll ends every 30s and restarts at once, so the gap between
-// two polls is short.
+// polling reports whether an app on any target is waiting on /next, or was a moment ago.
 func (s *Server) polling() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.inflight > 0 || (!s.lastPoll.IsZero() && time.Since(s.lastPoll) < s.cfg.PollWindow)
+	for _, e := range s.launches {
+		if s.pollingLocked(e) {
+			return true
+		}
+	}
+	return false
 }
 
+// pollingOn reports whether st's app is waiting on /next, or was a moment ago. The app's long poll
+// ends every 30s and restarts at once, so the gap between two polls is short.
+func (s *Server) pollingOn(st *targetLaunch) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pollingLocked(st)
+}
+
+func (s *Server) pollingLocked(st *targetLaunch) bool {
+	return st.inflight > 0 || (!st.lastPoll.IsZero() && time.Since(st.lastPoll) < s.cfg.PollWindow)
+}
+
+// publish hands rec to the newest launch's app.
 func (s *Server) publish(rec map[string]any) {
+	s.mu.Lock()
+	st := s.newestLocked()
+	s.mu.Unlock()
+	s.publishTo(st, rec)
+}
+
+// publishTo makes rec the notice st's app gets from /next.
+func (s *Server) publishTo(st *targetLaunch, rec map[string]any) {
 	rec["publishedAt"] = time.Now().UnixMilli()
 	s.mu.Lock()
 	if seq := noticeSeq(rec); seq > s.counter {
 		s.counter = seq
 	}
-	s.latest = rec
-	close(s.changed)
-	s.changed = make(chan struct{})
+	st.latest = rec
+	close(st.changed)
+	st.changed = make(chan struct{})
 	s.mu.Unlock()
 }
 
@@ -389,7 +415,8 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	}
 	launch, _ := rec["launch"].(string)
 	target, _ := rec["target"].(string)
-	if why := s.staleLoader(launch, target); why != "" {
+	st, why := s.loaderEntry(launch, target)
+	if why != "" {
 		// Kept in the log, but no apply waits on it.
 		rec["receivedAt"] = time.Now().UnixMilli()
 		rec["ignored"] = why
@@ -400,37 +427,13 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	s.ingestReport(rec)
+	s.ingestReport(st, rec)
 	w.WriteHeader(204)
 }
 
-// staleLoader says why an app polling /next or posting /report over HTTP is not the one liveswap
-// last launched, or "" when it may be. launch is the LIVESWAP_LAUNCH an iOS loader sends; target is
-// the loupe target id the Android runtime sends. An app that sends neither (an older loader or
-// runtime, an app started by hand) is only turned away while the last launch is on a physical
-// iPhone, which never uses HTTP. Without this, an app left running on a simulator or another
-// Android device takes the current launch's patch, and its report can answer that launch's apply.
-//
-// Android sends its target rather than a launch id because loupe asks /launch-spec, and so starts a
-// new launch, even when it then finds the agent already attached to the running process; that
-// process keeps the options it was attached with.
-func (s *Server) staleLoader(launch, target string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch {
-	case launch != "" && s.launchID != "" && launch != s.launchID:
-		return "from launch " + launch + ", not the current launch " + s.launchID
-	case target != "" && s.lastLaunch.Target != "" && target != s.lastLaunch.Target:
-		return "from target " + target + ", not the last launch's target " + s.lastLaunch.Target
-	case launch == "" && target == "" && s.lastLaunch.Platform == "ios-device":
-		return "over HTTP while the last launch is on a physical iPhone"
-	}
-	return ""
-}
-
-// ingestReport takes one report from the app's loader: a POST to /report, or a line of the reports
-// file on a phone (startReportPump).
-func (s *Server) ingestReport(rec map[string]any) {
+// ingestReport takes one report from st's app: a POST to /report, or a line of the reports file on
+// a phone (startReportPump).
+func (s *Server) ingestReport(st *targetLaunch, rec map[string]any) {
 	rec["receivedAt"] = time.Now().UnixMilli()
 	line, _ := json.Marshal(rec)
 	s.mu.Lock()
@@ -439,30 +442,35 @@ func (s *Server) ingestReport(rec map[string]any) {
 	if ev == "baseline" {
 		// A loader built before the weak check doesn't say weakCheck, so a relaunch onto it
 		// turns the check off again.
-		s.weakCheck = rec["weakCheck"] == true
-		s.tokens = rec["tokens"] == true
-		s.uuids = nil
+		st.weakCheck = rec["weakCheck"] == true
+		st.tokens = rec["tokens"] == true
+		st.uuids = nil
 		if us, ok := rec["uuids"].([]any); ok {
 			for _, u := range us {
 				if u, ok := u.(string); ok {
-					s.uuids = append(s.uuids, u)
+					st.uuids = append(st.uuids, u)
 				}
 			}
 		}
-		s.saveLoaderLocked()
+	}
+	if ev == "baseline" || ev == "attach" {
+		// pill: this loader draws liveswap's in-app pill. A loader from before it says nothing.
+		st.inAppPill = rec["pill"] == true
+		st.flagsFrom = st.id
+		s.saveLaunchesLocked()
 	}
 	// A process's first report: the iOS loader's baseline, the Android runtime's attach.
-	if (ev == "baseline" || ev == "attach") && s.startWaiter != nil {
+	if (ev == "baseline" || ev == "attach") && st.startWaiter != nil {
 		select {
-		case s.startWaiter <- rec:
+		case st.startWaiter <- rec:
 		default:
 		}
 	}
 	if ev == "patch" {
 		seq := noticeSeq(rec)
 		// Recorded here, not in /apply, so a report that lands after its apply gave up still counts.
-		if ok, _ := rec["ok"].(bool); ok && seq > s.applied {
-			s.applied = seq
+		if ok, _ := rec["ok"].(bool); ok && seq > st.applied {
+			st.applied = seq
 		}
 		if ch, ok := s.waiters[seq]; ok {
 			select {
@@ -488,22 +496,23 @@ func (s *Server) expectReport(seq int64) (<-chan map[string]any, func()) {
 	}
 }
 
+// loaderChecksWeak, loaderReadsTokens and appliedSeq are what the newest launch's loader said.
 func (s *Server) loaderChecksWeak() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.weakCheck
+	return s.newestLocked().weakCheck
 }
 
 func (s *Server) loaderReadsTokens() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tokens
+	return s.newestLocked().tokens
 }
 
 func (s *Server) appliedSeq() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.applied
+	return s.newestLocked().applied
 }
 
 func (s *Server) nextSeq() int64 {
@@ -532,4 +541,13 @@ func (s *Server) stopCtx() context.Context {
 		return context.Background()
 	}
 	return s.stop
+}
+
+// handleStatus answers GET /status?target=<loupe target id> with {"ok":true,"attached":bool,
+// "pill":bool}. attached: liveswap has a launch for target. pill: the app's loader there draws
+// liveswap's in-app pill, so a host showing its own agent pill on that screen can leave it off.
+// A target liveswap doesn't know answers both false. loupe reads it through its /api/ext proxy.
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	attached, pill := s.targetStatus(r.URL.Query().Get("target"))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "attached": attached, "pill": pill})
 }

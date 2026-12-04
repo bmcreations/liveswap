@@ -44,17 +44,21 @@ var errNoSpec = errors.New("liveswap has no project for the app it launched: cal
 	"?project=<the app's project directory> (loupe ext call sends its working directory as X-Loupe-Cwd), " +
 	"or start liveswap with -build-cmd")
 
-// currentSpec is the builder to run now. With -build-cmd that is always the flags. Without, it is
-// the project the last /apply resolved, but only while the launch record still names that
-// project's app: a launch of another app makes the next /apply resolve again.
-func (s *Server) currentSpec() (buildSpec, bool) {
+// currentSpec is the builder to run now for st's app. With -build-cmd that is always the flags.
+// Without, it is the project the last /apply resolved, but only while st's launch record names that
+// project's app: a launch of another app makes the next /apply resolve again. A nil st is the
+// newest launch.
+func (s *Server) currentSpec(st *targetLaunch) (buildSpec, bool) {
 	if s.cfg.BuildCmd != "" {
 		return buildSpec{Cmd: s.cfg.BuildCmd, Dir: s.cfg.BuildDir}, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if st == nil {
+		st = s.newestLocked()
+	}
 	p := s.proj
-	if p == nil || p.Platform != s.lastLaunch.Platform || p.Package != s.lastLaunch.Package {
+	if p == nil || p.Platform != st.rec.Platform || p.Package != st.rec.Package {
 		return buildSpec{}, false
 	}
 	return p.Spec, true
@@ -94,7 +98,7 @@ func projectDir(r *http.Request) string {
 // useProject resolves the /apply's project for the launched app and makes it the one builds run
 // for. It is the first thing a project-mode /apply does. A project already resolved for the same
 // directory and app is reused.
-func (s *Server) useProject(r *http.Request) (*project, *resolveError) {
+func (s *Server) useProject(st *targetLaunch, r *http.Request) (*project, *resolveError) {
 	dir := projectDir(r)
 	if dir == "" {
 		return nil, &resolveError{400, "noProject", "name the app's project directory: /apply?project=<absolute path>, " +
@@ -108,13 +112,10 @@ func (s *Server) useProject(r *http.Request) (*project, *resolveError) {
 	if !isDir(dir) {
 		return nil, &resolveError{400, "badProject", fmt.Sprintf("project %s is not a directory on this Mac; pass the app's project directory", dir), nil}
 	}
-	l, ok := s.launchRecorded()
-	if !ok {
-		return nil, &resolveError{409, "noLaunch", fmt.Sprintf("liveswap hasn't seen the app launch, so it doesn't know which app or platform to build: "+
-			"launch the app through loupe with liveswap (POST /api/input {\"action\":\"launch\",\"package\":\"<id>\",\"with\":[%q]}), then apply again", s.name()), nil}
-	}
-	if t := r.URL.Query().Get("target"); t != "" && l.Target != "" && t != l.Target {
-		return nil, &resolveError{409, "noLaunch", otherTargetMsg(l, t, s.name()), map[string]any{"launchedOn": l.Target}}
+	l := s.record(st)
+	if l.Package == "" {
+		msg, extra := s.noLaunch(r.URL.Query().Get("target"), "liveswap doesn't know which app or platform to build")
+		return nil, &resolveError{409, "noLaunch", msg, extra}
 	}
 	if p := s.currentProject(); p != nil && p.Dir == dir && p.Platform == l.Platform && p.Package == l.Package {
 		return p, nil
@@ -128,7 +129,7 @@ func (s *Server) useProject(r *http.Request) (*project, *resolveError) {
 		// A Revyl simulator runs a simulator build: sdkFor gives iphonesimulator.
 		p, rerr = s.resolveIOS(dir, l)
 	default:
-		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the last launch was on %q; liveswap builds for an iOS simulator, a physical iPhone, a Revyl iOS simulator or Android", l.Platform), nil}
+		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the app on this target was launched on platform %q; liveswap builds for an iOS simulator, a physical iPhone, a Revyl iOS simulator or Android", l.Platform), nil}
 	}
 	if rerr != nil {
 		if rerr.extra == nil {
@@ -174,15 +175,18 @@ func (s *Server) releaseProject(p *project) {
 	}
 }
 
-// launchChanged drops the resolved project when a launch names another app, so its warm compiler
-// and toolchain mapping don't outlive it.
-func (s *Server) launchChanged(l launchRecord) {
+// launchChanged drops the resolved project once no target's launch names its app any more, so its
+// warm compiler and toolchain mapping don't outlive it.
+func (s *Server) launchChanged() {
 	s.mu.Lock()
 	old := s.proj
-	if old != nil && (old.Platform != l.Platform || old.Package != l.Package) {
+	for _, e := range s.launches {
+		if old != nil && old.Platform == e.rec.Platform && old.Package == e.rec.Package {
+			old = nil
+		}
+	}
+	if old != nil {
 		s.proj = nil
-	} else {
-		old = nil
 	}
 	s.mu.Unlock()
 	if old != nil {

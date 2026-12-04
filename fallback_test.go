@@ -205,7 +205,7 @@ func TestExecBuildReturnsARefusal(t *testing.T) {
 	s := &Server{cfg: Config{BuildDir: t.TempDir(), BuildTimeout: 5 * time.Second}}
 	run := func(cmd string) error {
 		s.cfg.BuildCmd = cmd
-		_, err := s.runBuild(context.Background(), 1)
+		_, err := s.runBuild(context.Background(), nil, 1)
 		return err
 	}
 	var re *refusedError

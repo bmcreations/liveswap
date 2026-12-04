@@ -282,7 +282,7 @@ func TestPatchedTypesReachTheAppAndItsRefreshReportComesBack(t *testing.T) {
 	var notice map[string]any
 	stop := g.app(t, func(seq int64) string {
 		g.s.mu.Lock()
-		b, _ := json.Marshal(g.s.latest)
+		b, _ := json.Marshal(g.s.newestLocked().latest)
 		g.s.mu.Unlock()
 		mu.Lock()
 		json.Unmarshal(b, &notice)
@@ -358,7 +358,7 @@ func TestBuildFailed(t *testing.T) {
 	if code != 422 || out["code"] != "buildFailed" || !strings.Contains(out["output"].(string), "unresolved") {
 		t.Fatalf("%d %v", code, out)
 	}
-	if g.s.latest["seq"].(float64) != 0 {
+	if g.s.newest().latest["seq"].(float64) != 0 {
 		t.Fatal("something was published")
 	}
 }
@@ -543,7 +543,7 @@ func TestApplyAndPublishRequireTheToken(t *testing.T) {
 		}
 	}
 	g.s.mu.Lock()
-	seq := g.s.latest["seq"]
+	seq := g.s.newestLocked().latest["seq"]
 	g.s.mu.Unlock()
 	if seq != float64(0) {
 		t.Errorf("a rejected request changed the latest notice: seq %v", seq)
@@ -795,7 +795,7 @@ func TestBuildsSeeTheLastAppliedSeq(t *testing.T) {
 func TestAnotherLaunchNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
 	g := newRig(t, "true")
 	g.s.mu.Lock()
-	g.s.launchID = "new"
+	g.s.newestLocked().id = "new"
 	g.s.mu.Unlock()
 	seq := g.s.nextSeq()
 	if code := publish(g, "Bearer tok", fmt.Sprintf(`{"seq":%d,"name":"x"}`, seq)); code != 204 {
@@ -826,7 +826,7 @@ func TestAnotherLaunchNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.applied }
+	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.newestLocked().applied }
 	report("old")
 	if applied() == seq {
 		t.Fatal("a report from launch old counted as applied")
@@ -843,8 +843,9 @@ func TestAnotherLaunchNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
 func TestAnotherAndroidTargetNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
 	g := newRig(t, "true")
 	g.s.mu.Lock()
-	g.s.launchID = "new"
-	g.s.lastLaunch = launchRecord{Target: "SM02G4061915766", Platform: "android", Package: "com.x"}
+	e := g.s.entryLocked("SM02G4061915766")
+	e.id, e.rec = "new", launchRecord{Target: "SM02G4061915766", Platform: "android", Package: "com.x"}
+	g.s.recent = e.target
 	g.s.mu.Unlock()
 	seq := g.s.nextSeq()
 	if code := publish(g, "Bearer tok", fmt.Sprintf(`{"seq":%d,"name":"x"}`, seq)); code != 204 {
@@ -875,7 +876,7 @@ func TestAnotherAndroidTargetNeitherTakesThePatchNorAnswersTheApply(t *testing.T
 		}
 		resp.Body.Close()
 	}
-	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.applied }
+	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.newestLocked().applied }
 	report("emulator-5554")
 	if applied() == seq {
 		t.Fatal("a report from the emulator counted as applied")
@@ -903,7 +904,10 @@ func TestStaleLoader(t *testing.T) {
 		{"new", "ios-device", "ios:PHONE", "", "emulator-5554", true}, // an Android app while the last launch is a phone
 		{"new", "android", "", "", "emulator-5554", false},            // no target recorded
 	} {
-		s := &Server{launchID: tc.current, lastLaunch: launchRecord{Platform: tc.platform, Target: tc.lastTarget}}
+		s := &Server{}
+		if tc.current != "" {
+			s.launched(tc.lastTarget, tc.current, launchRecord{Platform: tc.platform, Target: tc.lastTarget, Package: "com.x"})
+		}
 		if got := s.staleLoader(tc.launch, tc.target) != ""; got != tc.stale {
 			t.Errorf("%+v: stale %v", tc, got)
 		}
