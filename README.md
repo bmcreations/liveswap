@@ -1,8 +1,8 @@
 # liveswap
 
 A [loupe](https://github.com/bmcreations/loupe) extension that swaps code edits into a running
-debug app on an iOS simulator (SwiftUI, UIKit) or Android emulator (Kotlin, Java, Compose) without
-a relaunch, and answers with a screenshot and the UI tree of the result.
+debug app on an iOS simulator or iPhone (SwiftUI, UIKit) or an Android emulator or phone (Kotlin,
+Java, Compose) without a relaunch, and answers with a screenshot and the UI tree of the result.
 
 You edit the app's source and call `POST /apply` with the project's directory. liveswap compiles
 what changed since the installed build, hands the patch to the app, waits for the screen to settle,
@@ -14,11 +14,16 @@ flowchart LR
     you["You or an agent<br/>edit source"] -->|"POST /apply?project=dir"| ls["liveswap<br/>127.0.0.1:18492"]
     ls -->|"compile changed code"| b["builder<br/>(Swift thunk / warm Kotlin compiler)"]
     b -->|patch| ls
-    app["app on simulator<br/>or emulator"] -->|"polls for patches"| ls
+    app["app on simulator,<br/>emulator or Android phone"] -->|"polls for patches"| ls
     ls -->|"screenshot + UI tree"| loupe["loupe"]
     loupe -->|"launch with loader / agent"| app
     ls -->|answer| you
 ```
+
+A physical iPhone doesn't poll: liveswap passes patches and reports through files in the app's
+container, using loupe's `/api/app-file`. [docs/reference.md](docs/reference.md) covers how the
+app reaches liveswap on each kind of device, and [docs/limits.md](docs/limits.md) lists what has
+run on which.
 
 An edit that can't be patched into a running process, such as a new `@State` property or a
 changed top-level `val`, falls back to a full build, install and relaunch, and the answer says
