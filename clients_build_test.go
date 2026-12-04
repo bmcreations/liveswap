@@ -176,3 +176,43 @@ echo "xcrun $*" >> "$CALLS"
 		})
 	}
 }
+
+func TestLoaderBuildForAMinimumSimulatorVersion(t *testing.T) {
+	script, _ := filepath.Abs(filepath.Join("ios", "loader", "build.sh"))
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	// Every xcrun and codesign call is recorded; none answers simctl, which this mode must not ask.
+	writeExec(t, filepath.Join(bin, "xcrun"), `echo "xcrun $*" >> "$CALLS"
+`)
+	writeExec(t, filepath.Join(bin, "codesign"), `echo "codesign $*" >> "$CALLS"
+`)
+	for _, c := range []struct{ ver, target string }{
+		{"26.0", "arm64-apple-ios26.0-simulator"},
+		{"27.1", "arm64-apple-ios27.1-simulator"},
+		{"16.4", ""},
+		{"26", ""},
+		{"26.0;x", ""},
+	} {
+		t.Run(c.ver, func(t *testing.T) {
+			calls := filepath.Join(t.TempDir(), "calls")
+			out := filepath.Join(t.TempDir(), "out")
+			cmd := exec.Command("sh", script, "iphonesimulator", c.ver, out)
+			cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HOME=" + dir, "CALLS=" + calls}
+			msg, err := cmd.CombinedOutput()
+			ran, _ := os.ReadFile(calls)
+			if c.target == "" {
+				if err == nil || len(ran) > 0 || strings.Count(strings.TrimSpace(string(msg)), "\n") != 0 {
+					t.Fatalf("want one line and nothing run for %q (err %v), ran:\n%s\noutput:\n%s", c.ver, err, ran, msg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("build.sh: %v\n%s", err, msg)
+			}
+			if strings.Contains(string(ran), "simctl") || !strings.Contains(string(ran), "-target "+c.target+" ") ||
+				!strings.Contains(string(ran), "codesign -f -s - "+filepath.Join(out, "liveswap_loader.dylib")) {
+				t.Fatalf("want -target %s, a signature and no simctl, build.sh ran:\n%s", c.target, ran)
+			}
+		})
+	}
+}
