@@ -42,9 +42,9 @@
 
 ## Not yet done
 
-- The edit pill hasn't run on a device yet; the server and Android poll loop are tested against a
-  fake loupe and the iOS loader's parser in `loader_test.py`. It needs loupe's
-  `/api/transactions` (`feat/agent-transactions`); against an older loupe there is no pill.
+- The edit pill has run on one iOS simulator and one Android emulator, against loupe's
+  `feat/agent-transactions` (`/api/transactions`); against an older loupe there is no pill. Its
+  look is a placeholder.
 - No pill on a physical iPhone (the run-folder loader) or on Android below API 29, where the
   runtime has no public way to find the activity's window.
 - On a Revyl simulator the pill hasn't been tried.

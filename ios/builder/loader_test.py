@@ -313,11 +313,11 @@ class LogicTest(unittest.TestCase):
         self.assertEqual(self.pill({"pillSeq": 7, "pill": {"state": "working", "text": "Claude is making changes…", "ttlMs": 90000}}),
                          [7, "working", "Claude is making changes…", 90000])
 
-    def test_pill_done_shows_its_detail_and_goes_soon(self):
+    def test_pill_done_shows_its_detail(self):
         self.assertEqual(self.pill({"pillSeq": 8, "pill": {"state": "done", "text": "Changes applied", "detail": "on screen in 0.4 s", "ttlMs": 4000}}),
-                         [8, "done", "on screen in 0.4 s", 1500])
+                         [8, "done", "on screen in 0.4 s", 4000])
         self.assertEqual(self.pill({"pillSeq": 8, "pill": {"state": "done", "text": "Changes applied", "detail": "", "ttlMs": 4000}}),
-                         [8, "done", "Changes applied", 1500])
+                         [8, "done", "Changes applied", 4000])
 
     def test_pill_error_names_the_code(self):
         self.assertEqual(self.pill({"pillSeq": 9, "pill": {"state": "error", "text": "Changes not applied", "detail": "buildFailed", "ttlMs": 4000}}),

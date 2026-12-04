@@ -454,7 +454,7 @@ transaction itself, so the pill shows for the build and the settle.
 While an agent holds a loupe transaction on the app's target, the app draws a pill at the top of
 the screen: a spinner and "Claude is making changes…" (the name comes from `X-Loupe-Agent`). When
 the transaction closes, it turns into a check with how long the change took to reach the screen,
-such as "on screen in 0.4 s", and goes after about 1.5 s. A failed apply shows "Changes not
+such as "on screen in 49 ms" or "on screen in 1.4 s", and goes after about 1.5 s. A failed apply shows "Changes not
 applied" with the error `code` for 4 s.
 
 loupe owns the transaction (`POST`, `DELETE` and a long-polled `GET` on `/api/transactions`, from
@@ -481,8 +481,14 @@ removes a pill when its `ttlMs` runs out. A notice always comes with `pill: null
 takes the pill down, waiting for the frame to commit, before it applies the patch.
 
 The pill isn't an accessibility element. On iOS it is a window above the app's that takes no
-touches; on Android it is a child of the focused activity's decor view, marked not important for
-accessibility, which needs API 29 or later. A Revyl build links the same loader.
+touches; on Android it is a child of the focused activity's decor view, which needs API 29 or
+later. There it is marked not important for accessibility and not visible to the user: loupe's and
+uiautomator's tree dumps ask for views that aren't important, but both skip one that isn't visible.
+A Revyl build links the same loader.
+
+Its look (colours, radius, padding, font, fades and the 1.5 s a done pill stays) is a placeholder
+for a later design, kept in one block in each loader: `LiveswapPillView.Look` in
+`ios/loader/Liveswap.swift` and the constants at the top of `PillView.java`.
 
 ## Rebuild fallback
 

@@ -964,7 +964,30 @@ func liveswapBundleUUIDs() -> [String] {
     /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
     private static var generation = 0
 
-    private static let purple = UIColor(red: 0.42, green: 0.27, blue: 0.95, alpha: 1)
+    /// The pill's look, all in one place so a later design replaces it in one edit. This one is a
+    /// placeholder: a neutral dark pill, white text, the system's green for the check.
+    enum Look {
+        static let background = UIColor(white: 0.11, alpha: 0.94)
+        static let text = UIColor.white
+        static let success = UIColor.systemGreen
+        static let failure = UIColor.white
+        static let font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        static let iconPoints: CGFloat = 15
+        static let height: CGFloat = 36
+        static let radius: CGFloat = 18
+        static let leading: CGFloat = 14
+        static let trailing: CGFloat = 16
+        /// Between the spinner or icon and the text.
+        static let gap: CGFloat = 8
+        /// The spinner's or the icon's width.
+        static let iconWidth: CGFloat = 20
+        /// Below the status bar or the island.
+        static let top: CGFloat = 6
+        static let fadeIn: TimeInterval = 0.2
+        static let fadeOut: TimeInterval = 0.25
+        /// How long a done pill stays before it goes on its own, however long liveswap allows.
+        static let doneMs = 1500
+    }
 
     /// Shows `pill`, or hides the pill when it is nil. A nil comes with a patch notice: the pill
     /// goes at once, with no fade, and the frame without it is committed before this returns, so
@@ -992,17 +1015,19 @@ func liveswapBundleUUIDs() -> [String] {
             spinner.isHidden = true
             icon.isHidden = false
             icon.image = UIImage(systemName: pill.state == .done ? "checkmark.circle.fill" : "xmark.circle.fill")
+            icon.tintColor = pill.state == .done ? Look.success : Look.failure
         }
         place(window)
         if window.isHidden {
             window.alpha = 0
             window.isHidden = false
-            UIView.animate(withDuration: 0.2) { window.alpha = 1 }
+            UIView.animate(withDuration: Look.fadeIn) { window.alpha = 1 }
         }
         let shown = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(pill.ttlMs)) {
+        let ttl = pill.state == .done ? min(pill.ttlMs, Look.doneMs) : pill.ttlMs
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ttl)) {
             guard shown == generation, let window = LiveswapPillView.window, !window.isHidden else { return }
-            UIView.animate(withDuration: 0.25, animations: { window.alpha = 0 }) { _ in
+            UIView.animate(withDuration: Look.fadeOut, animations: { window.alpha = 0 }) { _ in
                 if shown == generation { window.isHidden = true }
             }
         }
@@ -1019,25 +1044,24 @@ func liveswapBundleUUIDs() -> [String] {
         window.windowLevel = .statusBar
         window.isUserInteractionEnabled = false
         window.accessibilityElementsHidden = true
-        window.backgroundColor = purple
+        window.backgroundColor = Look.background
         window.layer.cornerCurve = .continuous
         window.clipsToBounds = true
 
-        label.font = .systemFont(ofSize: 14, weight: .semibold)
-        label.textColor = .white
+        label.font = Look.font
+        label.textColor = Look.text
         label.lineBreakMode = .byTruncatingTail
-        spinner.color = .white
-        icon.tintColor = .white
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        spinner.color = Look.text
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: Look.iconPoints, weight: .semibold)
         let row = UIStackView(arrangedSubviews: [spinner, icon, label])
         row.axis = .horizontal
         row.alignment = .center
-        row.spacing = 8
+        row.spacing = Look.gap
         row.translatesAutoresizingMaskIntoConstraints = false
         window.addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: window.leadingAnchor, constant: 14),
-            row.trailingAnchor.constraint(equalTo: window.trailingAnchor, constant: -16),
+            row.leadingAnchor.constraint(equalTo: window.leadingAnchor, constant: Look.leading),
+            row.trailingAnchor.constraint(equalTo: window.trailingAnchor, constant: -Look.trailing),
             row.centerYAnchor.constraint(equalTo: window.centerYAnchor),
         ])
         window.isHidden = true
@@ -1050,11 +1074,10 @@ func liveswapBundleUUIDs() -> [String] {
         guard let scene = window.windowScene else { return }
         let bounds = scene.coordinateSpace.bounds
         let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
-        let height: CGFloat = 36
-        let content = label.intrinsicContentSize.width + 8 + 20 + 14 + 16
+        let content = label.intrinsicContentSize.width + Look.gap + Look.iconWidth + Look.leading + Look.trailing
         let width = min(ceil(content), bounds.width - 32)
-        window.frame = CGRect(x: (bounds.width - width) / 2, y: top + 6, width: width, height: height)
-        window.layer.cornerRadius = height / 2
+        window.frame = CGRect(x: (bounds.width - width) / 2, y: top + Look.top, width: width, height: Look.height)
+        window.layer.cornerRadius = Look.radius
         window.layoutIfNeeded()
     }
 }

@@ -406,7 +406,7 @@ func TestRuntimeShowsThePill(t *testing.T) {
 	out.waitLine(t, "PILL none", 1)
 
 	ftx.post("claude", "s1", "")
-	out.waitLine(t, "PILL working 9", 1) // ttlMs of a 90 s lease, less what has passed
+	out.waitLine(t, "PILL working ", 1) // its ttlMs is a 90 s lease less what has passed, so not fixed
 
 	// /apply holds the pill from publish until settle.
 	g.s.holdPill(true)
@@ -417,7 +417,7 @@ func TestRuntimeShowsThePill(t *testing.T) {
 	out.waitLine(t, "PILL working", 2)
 
 	ftx.del("claude", "s1", "done", "on screen in 0.4 s")
-	out.waitLine(t, "PILL done 1500 on screen in 0.4 s", 1)
+	out.waitLine(t, "PILL done 4000 on screen in 0.4 s", 1)
 	out.waitLine(t, "PILL none", 3) // dropped 5 s after the close (300 ms in the fake)
 	got := wait()
 

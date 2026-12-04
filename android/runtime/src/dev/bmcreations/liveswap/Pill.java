@@ -20,9 +20,6 @@ final class Pill {
         void show(Pill pill);
     }
 
-    /** How long a done pill stays before it goes on its own. */
-    static final long DONE_MS = 1500;
-
     /** "working", "done" or "error". */
     final String state;
     final String text;
@@ -79,8 +76,7 @@ final class Pill {
         if (!(text instanceof String) || ((String) text).isEmpty()) return null;
         if (!(ttl instanceof Long) || (Long) ttl <= 0) return null;
         String d = detail instanceof String && !((String) detail).isEmpty() ? (String) detail : null;
-        long ms = state.equals("done") ? Math.min((Long) ttl, DONE_MS) : (Long) ttl;
-        return new Pill((String) state, (String) text, d, ms);
+        return new Pill((String) state, (String) text, d, (Long) ttl);
     }
 
     /** JSON to Map, List, String, Long, Double, Boolean and null. */

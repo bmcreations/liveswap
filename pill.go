@@ -517,13 +517,22 @@ func doneDetail(resp map[string]any, elapsed time.Duration) string {
 	}
 	if t, ok := resp["timings"].(map[string]any); ok {
 		if ms, ok := t["shownMs"].(float64); ok {
-			return fmt.Sprintf("on screen in %.1f s", ms/1000)
+			return onScreen(ms)
 		}
 	}
 	if ms, ok := resp["applyMs"].(int64); ok {
-		return fmt.Sprintf("on screen in %.1f s", float64(ms)/1000)
+		return onScreen(float64(ms))
 	}
 	return ""
+}
+
+// onScreen says how long a change took to reach the screen: in milliseconds under a second, where
+// tenths of a second would round a 49 ms patch to "0.0 s", else in seconds.
+func onScreen(ms float64) string {
+	if ms < 999.5 {
+		return fmt.Sprintf("on screen in %.0f ms", ms)
+	}
+	return fmt.Sprintf("on screen in %.1f s", ms/1000)
 }
 
 // rebuildText is the pill's line while the fallback rebuilds and relaunches the app.

@@ -552,3 +552,23 @@ func TestPillTargetNotListed(t *testing.T) {
 		t.Fatalf("pill turned off for an unlisted target: %s", logs.String())
 	}
 }
+
+// The done pill's detail stays readable for a patch faster than a tenth of a second.
+func TestDoneDetail(t *testing.T) {
+	cases := []struct {
+		resp map[string]any
+		want string
+	}{
+		{map[string]any{"timings": map[string]any{"shownMs": 49.0}}, "on screen in 49 ms"},
+		{map[string]any{"timings": map[string]any{"shownMs": 999.6}}, "on screen in 1.0 s"},
+		{map[string]any{"timings": map[string]any{"shownMs": 1440.0}}, "on screen in 1.4 s"},
+		{map[string]any{"applyMs": int64(210)}, "on screen in 210 ms"},
+		{map[string]any{"fallback": "rebuild"}, "rebuilt in 3 s"},
+		{map[string]any{}, ""},
+	}
+	for _, c := range cases {
+		if got := doneDetail(c.resp, 3*time.Second); got != c.want {
+			t.Errorf("doneDetail(%v) = %q, want %q", c.resp, got, c.want)
+		}
+	}
+}

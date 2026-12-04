@@ -30,14 +30,35 @@ import java.util.concurrent.TimeUnit;
  *
  * The pill is a view on the focused activity's decor view, above the content. It is not clickable,
  * so a touch on it goes on to the app under it, and it hides itself and its children from
- * accessibility, so loupe's UI tree and TalkBack see the app alone. The app needs no change.
+ * accessibility and marks them not visible to the user, so loupe's UI tree and TalkBack see the
+ * app alone. The app needs no change.
  * It needs API 29 (WindowInspector, frame commit callbacks); below that there is no pill.
  */
 final class PillView implements Pill.Shower {
     private static final String TAG = "liveswap";
     /** How long a hide waits for the frame without the pill. */
     private static final long HIDE_CAP_MS = 1000;
-    private static final int PURPLE = Color.rgb(107, 69, 242);
+
+    // The pill's look, all in one place so a later design replaces it in one edit. This one is a
+    // placeholder: a neutral dark pill, white text, a system green for the check.
+    private static final int BACKGROUND = Color.argb(240, 28, 28, 30);
+    private static final int TEXT = Color.WHITE;
+    private static final int SUCCESS = Color.rgb(52, 199, 89);
+    private static final int FAILURE = Color.WHITE;
+    private static final String FONT = "sans-serif-medium";
+    private static final float TEXT_SP = 14;
+    private static final float ICON_SP = 15;
+    private static final float SPINNER_DP = 16;
+    private static final float RADIUS_DP = 18;
+    private static final float PAD_START_DP = 14, PAD_END_DP = 16, PAD_VERTICAL_DP = 8;
+    /** Between the spinner or icon and the text. */
+    private static final float GAP_DP = 8;
+    /** Below the status bar or the cutout. */
+    private static final float TOP_DP = 6;
+    private static final float ELEVATION_DP = 6;
+    private static final long FADE_IN_MS = 200, FADE_OUT_MS = 250;
+    /** How long a done pill stays before it goes on its own, however long liveswap allows. */
+    private static final long DONE_MS = 1500;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private LinearLayout pill;
@@ -103,28 +124,29 @@ final class PillView implements Pill.Shower {
         spinner.setVisibility(working ? View.VISIBLE : View.GONE);
         icon.setVisibility(working ? View.GONE : View.VISIBLE);
         icon.setText(p.state.equals("done") ? "✓" : "✕");
+        icon.setTextColor(p.state.equals("done") ? SUCCESS : FAILURE);
         if (pill.getParent() != decor) {
             if (pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-            lp.topMargin = top(decor) + dp(decor.getContext(), 6);
+            lp.topMargin = top(decor) + dp(decor.getContext(), TOP_DP);
             pill.setAlpha(0f);
             decor.addView(pill, lp);
-            pill.animate().alpha(1f).setDuration(200).start();
+            pill.animate().alpha(1f).setDuration(FADE_IN_MS).start();
         }
         main.postDelayed(new Runnable() {
             @Override
             public void run() {
                 if (shown != generation || pill == null || pill.getParent() == null) return;
-                pill.animate().alpha(0f).setDuration(250).withEndAction(new Runnable() {
+                pill.animate().alpha(0f).setDuration(FADE_OUT_MS).withEndAction(new Runnable() {
                     @Override
                     public void run() {
                         if (shown == generation && pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
                     }
                 }).start();
             }
-        }, p.ttlMs);
+        }, p.state.equals("done") ? Math.min(p.ttlMs, DONE_MS) : p.ttlMs);
     }
 
     /** The decor view of the activity window that has focus, else the last one shown. */
@@ -156,38 +178,49 @@ final class PillView implements Pill.Shower {
         pill = new LinearLayout(c);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(c, 14), dp(c, 8), dp(c, 16), dp(c, 8));
+        pill.setPadding(dp(c, PAD_START_DP), dp(c, PAD_VERTICAL_DP), dp(c, PAD_END_DP), dp(c, PAD_VERTICAL_DP));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(PURPLE);
-        bg.setCornerRadius(dp(c, 18));
+        bg.setColor(BACKGROUND);
+        bg.setCornerRadius(dp(c, RADIUS_DP));
         pill.setBackground(bg);
-        pill.setElevation(dp(c, 6));
+        pill.setElevation(dp(c, ELEVATION_DP));
         pill.setClickable(false);
         pill.setFocusable(false);
         pill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
         spinner = new ProgressBar(c);
-        spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
-        int s = dp(c, 16);
+        spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(TEXT));
+        int s = dp(c, SPINNER_DP);
         pill.addView(spinner, new LinearLayout.LayoutParams(s, s));
 
         icon = new TextView(c);
-        icon.setTextColor(Color.WHITE);
-        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, ICON_SP);
         icon.setTypeface(Typeface.DEFAULT_BOLD);
         pill.addView(icon);
 
         label = new TextView(c);
-        label.setTextColor(Color.WHITE);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTextColor(TEXT);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, TEXT_SP);
+        label.setTypeface(Typeface.create(FONT, Typeface.NORMAL));
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(c, 8);
+        lp.leftMargin = dp(c, GAP_DP);
         pill.addView(label, lp);
+        for (View v : new View[] {pill, spinner, icon, label}) v.setAccessibilityDelegate(UNSEEN);
     }
+
+    // UNSEEN marks the pill's nodes not visible to the user. Not-important alone isn't enough: a
+    // tree dump that asks for not-important views, as uiautomator's and loupe's do, still gets
+    // them, and both skip a node that isn't visible to the user, with everything under it.
+    private static final View.AccessibilityDelegate UNSEEN = new View.AccessibilityDelegate() {
+        @Override
+        public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            info.setVisibleToUser(false);
+        }
+    };
 
     private static int dp(Context c, float dp) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, c.getResources().getDisplayMetrics()));
