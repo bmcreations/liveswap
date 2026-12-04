@@ -17,6 +17,14 @@
   [loupe #198](https://github.com/bmcreations/loupe/pull/198), which relays the socket from
   inside the app's uid (`run-as`) instead, and the Firebase reservation must be held by that
   loupe. Before #198 the apply answered `noReport` after 20 s.
+- A Revyl cloud iOS simulator has run through a loupe launch on one device, an iPhone 18 Pro Max
+  (iOS 27.0), with porchlight's `LIVESWAP_EMBED_LOADER=1` build installed through loupe. Five
+  patches that changed the "Today" text each showed in loupe's `/api/ui` 0.8 to 4.2 s after the
+  source file was written (median 1.6 s; the 4.2 s one was the first, with a cold compile). That
+  is as fine as the measure goes: each `/api/ui` call to the device took about 0.8 s. The `/apply`
+  answers took 3.0 to 6.6 s, since each also waits for the screen to settle and reads it back.
+  This needs loupe v0.7.0 or later, for its launch args and tunnel. An edit that needs a rebuild
+  answers 409 `needsUpload` instead of falling back, since liveswap doesn't reinstall the app there.
 - iOS patches replace function and computed-property bodies. The builder refuses a change to a
   stored property, type, signature, conformance or initializer, or to a file in a Swift package.
 - On Android the builder refuses a change to a class initializer, such as a top-level or companion
@@ -67,5 +75,8 @@
   so the before-shot is late on almost every apply.
 - On a physical iPhone, an app that was killed still reads as polling, because its reports file
   outlives it. An apply then waits for a report and ends in 504 `noReport`.
+
+- On a Revyl simulator the app links the loader, so a launch that also inserts one would load two
+  copies. The loader's guard against that hasn't run with two copies loaded.
 
 The UIKit refresh has its own limits, at the end of [Refreshing UIKit screens](notes/uikit-refresh.md).

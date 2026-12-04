@@ -78,15 +78,14 @@ symbols, and [SwiftUI redraw](notes/redraw-tokens.md),
 ## Revyl iOS: the loader linked into the app
 
 A Revyl cloud simulator takes no inserted library, so the Debug build links the loader and carries
-it in `Frameworks/` (`baseline.sh` with `LIVESWAP_EMBED_LOADER=1`). That `.app` is uploaded, and
-it is also the baseline patches are diffed against. The simulator reaches the Mac only through a
-`revyl device tunnel`, so liveswap opens a second listener that serves the app routes and nothing
-else, and registers it with loupe as `tunnelUrl`. A launch through loupe gets launch arguments, not
-environment: `-LiveswapServer` with the tunnel URL and `-LiveswapLaunch` with the launch id, which
-the loader reads from `UserDefaults`. From there each apply runs as on a local simulator. An edit
-that needs a rebuild answers 409 `needsUpload`, because liveswap can't upload or install a build
-there. This is liveswap's half of the contract; no patch has gone through a tunnel yet, and loupe's
-half is not built.
+it in `Frameworks/` (`baseline.sh` with `LIVESWAP_EMBED_LOADER=1`). That `.app` is installed through
+loupe, and it is also the baseline patches are diffed against. The simulator reaches the Mac only
+through a `revyl device tunnel`, so liveswap opens a second listener that serves the app routes and
+nothing else, and registers it with loupe as `tunnelUrl`. A launch through loupe gets launch
+arguments, not environment: `-LiveswapServer` with the tunnel URL and `-LiveswapLaunch` with the
+launch id, which the loader reads from `UserDefaults`. From there each apply runs as on a local
+simulator. An edit that needs a rebuild answers 409 `needsUpload`, because liveswap can't install a
+build there. [Limits](limits.md) has the timings from a Revyl simulator.
 
 ```mermaid
 sequenceDiagram

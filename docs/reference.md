@@ -164,7 +164,7 @@ the answer:
 | --- | --- | --- |
 | iOS simulator | `env`: `DYLD_INSERT_LIBRARIES`, the loader built for that simulator, `LIVESWAP_SERVER`, the listen address, and `LIVESWAP_LAUNCH` | Launches with them as `SIMCTL_CHILD_*`, the loader joined with the camera shim when one is staged. A running app is relaunched |
 | Android | The agent `.so` for the device's ABI, the runtime dex, options `runtime=@dex,server=local://liveswap,target=<loupe target>`, and `reverse: liveswap` | Runs `adb reverse localabstract:liveswap tcp:<port>` on every launch, then attaches the agent once the app is up, unless its `.so` is already in the process's maps |
-| Revyl iOS simulator (`revyl-ios`) | `args`: `-LiveswapServer` with the tunnel URL and `-LiveswapLaunch` with the launch id, and `tunnel: true`. Nothing is built: the app links the loader | Tunnels the port of the registered `tunnelUrl` with `revyl device tunnel`, then launches with each arg as a `--launch-arg`. Needs loupe v0.9.0 or later |
+| Revyl iOS simulator (`revyl-ios`) | `args`: `-LiveswapServer` with the tunnel URL and `-LiveswapLaunch` with the launch id, and `tunnel: true`. Nothing is built: the app links the loader | Tunnels the port of the registered `tunnelUrl` with `revyl device tunnel`, then launches with each arg as a `--launch-arg`. Needs loupe v0.7.0 or later |
 
 On Android the runtime reaches the extension over that abstract socket with `LocalSocket`, so the
 app needs no `INTERNET` permission. In an app without it, a TCP socket to the reverse failed with
@@ -204,21 +204,21 @@ The iOS builder takes its settings from the extension's environment:
 
 The argument after `--once` is the codesign identity for each patch, and `-` signs it ad hoc.
 
-**Revyl iOS simulator.** A Revyl cloud simulator takes no `DYLD_INSERT_LIBRARIES`, so the app
-links the loader instead. `LIVESWAP_EMBED_LOADER=1` makes `baseline.sh` build for arm64, link
+**Revyl iOS simulator.** A Revyl cloud simulator takes no `DYLD_INSERT_LIBRARIES`, so the app links
+the loader instead. `LIVESWAP_EMBED_LOADER=1` makes `baseline.sh` build for arm64, link
 `liveswap_loader.dylib` into the app target, copy it into `Frameworks/`, and zip the `.app`; the
-project needs no changes. Upload the zip it prints, not another build: it is the baseline patches
-are diffed against. The app's deployment target must not pass the Revyl runtime's iOS,
-`LIVESWAP_MAX_IOS` (27.0 by default), and `baseline.sh` stops if it does; add
-`IPHONEOS_DEPLOYMENT_TARGET=27.0` to the xcodebuild args then. Nothing here has run against
-Revyl or a loupe with Revyl support yet; the build was checked with `otool` on a sample app.
+project needs no changes. Install the zip it prints through loupe, not another build: it is the
+baseline patches are diffed against. The app's deployment target must not pass the Revyl runtime's
+iOS, `LIVESWAP_MAX_IOS` (27.0 by default), and `baseline.sh` stops if it does; add
+`IPHONEOS_DEPLOYMENT_TARGET=27.0` to the xcodebuild args then. [Limits](limits.md) has what has run
+on a Revyl simulator.
 
 ```sh
 export LIVESWAP_THUNK=$(ios/thunk/build.sh)
 LIVESWAP_EMBED_LOADER=1 ios/builder/baseline.sh <checkout> <Module> iphonesimulator \
   -project <X>.xcodeproj -scheme <Scheme>
-# upload <checkout>/.build/liveswap/<Module>.app.zip with revyl build upload, install it,
-# then launch it through loupe on the revyl:<session> target with "with":["liveswap"]
+# install <checkout>/.build/liveswap/<Module>.app.zip with POST /api/install?target=revyl:<session>,
+# then launch it through loupe on that target with "with":["liveswap"]
 LIVESWAP_PROJECT=<checkout> LIVESWAP_MODULE=<Module> LIVESWAP_SDK=iphonesimulator \
   ./liveswap -build-dir <checkout> -build-cmd 'python3 <src>/ios/builder/watch.py --once -'
 ```
@@ -363,7 +363,7 @@ its own. The extension has no claim logic. One apply runs at a time.
 | 409 | `ambiguousProject` | More than one app module or scheme matches; `candidates` lists them. Pass the one you mean as `project` |
 | 409 | `unsupportedPlatform` | The launched app's platform has no builder |
 | 409 | `needsBootstrap` | iOS with `fallback=0`: the app isn't liveswap's build, so a patch would replace nothing |
-| 409 | `needsUpload` | Revyl iOS: the edit needs the app rebuilt, or the app isn't liveswap's build (`fallback: "bootstrap"`). liveswap can't upload or install there; `error` says how to build and upload one |
+| 409 | `needsUpload` | Revyl iOS: the edit needs the app rebuilt, or the app isn't liveswap's build (`fallback: "bootstrap"`). liveswap can't install there; `error` says how to build and install one |
 | 422 | `noAppModule`, `noXcodeProject`, `noAppTarget`, `unsupportedProduct` | Nothing under `project` builds the launched app |
 | 422 | `noJdk`, `noAndroidSdk`, `noXcodegen`, `xcodegenFailed`, `xcodebuildFailed` | A tool the build needs is missing or failed; `error` says which and how to fix it |
 | 500 | `thunkFailed`, `bootstrapFailed` | iOS: building `liveswap-thunk`, or the first build, failed |
