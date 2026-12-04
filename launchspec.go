@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,13 +96,13 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		s.newLaunch()
+		st := s.newLaunch(req.Target)
 		s.recordLaunch(req)
 		s.warmIOS()
 		writeJSON(w, http.StatusOK, map[string]any{"env": map[string]string{
 			"DYLD_INSERT_LIBRARIES": dylib,
 			"LIVESWAP_SERVER":       "http://" + s.cfg.Addr,
-			"LIVESWAP_LAUNCH":       s.currentLaunch(),
+			"LIVESWAP_LAUNCH":       s.launchID(st),
 		}})
 	case "ios-device":
 		if !deviceUDIDRe.MatchString(req.UDID) {
@@ -121,22 +120,21 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		s.newLaunch()
+		st := s.newLaunch(req.Target)
 		s.recordLaunch(req)
 		s.warmIOS()
-		l, _ := s.launchRecorded()
-		s.startReportPump(l, s.currentLaunch())
-		writeJSON(w, http.StatusOK, deviceLaunchAnswer(dylib, s.currentLaunch()))
+		s.startReportPump(st)
+		writeJSON(w, http.StatusOK, deviceLaunchAnswer(dylib, s.launchID(st)))
 	case "revyl-ios":
 		// The app carries the loader already: its Debug build links it (ios/builder/baseline.sh with
 		// LIVESWAP_EMBED_LOADER=1), as a Revyl simulator takes no DYLD_INSERT_LIBRARIES. So nothing is built.
 		// loupe passes the args with `revyl device launch --launch-arg`, which puts them in the app's
 		// UserDefaults, and tunnels the port of the registered tunnelUrl, the one named here.
-		s.newLaunch()
+		st := s.newLaunch(req.Target)
 		s.recordLaunch(req)
 		s.warmIOS()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"args":   []string{"-LiveswapServer", s.tunnelURL(), "-LiveswapLaunch", s.currentLaunch()},
+			"args":   []string{"-LiveswapServer", s.tunnelURL(), "-LiveswapLaunch", s.launchID(st)},
 			"tunnel": true,
 		})
 	case "android":
@@ -156,7 +154,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		s.newLaunch()
+		s.newLaunch(req.Target)
 		s.recordLaunch(req)
 		s.startPrewarm()
 		// The abstract socket the runtime dials: loupe runs `adb reverse localabstract:<name>
@@ -218,22 +216,6 @@ func defaultSrcDir() string {
 	return filepath.Dir(file)
 }
 
-// newLaunch marks that loupe is about to start a new app process. The process
-// runs the installed build with no patches, so the next build must not diff
-// against the patches the previous process had: builders drop their saved
-// state when LIVESWAP_LAUNCH changes.
-func (s *Server) newLaunch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.launchID = strconv.FormatInt(time.Now().UnixNano(), 10)
-}
-
-func (s *Server) currentLaunch() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.launchID
-}
-
 // startPrewarm runs the build command with LIVESWAP_PREWARM=1 for the launch
 // newLaunch just set, in the background: the Android builder takes the new
 // process's baseline and starts its warm compiler, so the launch's first apply
@@ -270,11 +252,11 @@ func (s *Server) prewarm() {
 	defer s.buildMu.Unlock()
 	start := time.Now()
 	row := map[string]any{"t": start.UTC().Format(time.RFC3339Nano), "launch": s.currentLaunch()}
-	sp, ok := s.currentSpec()
+	sp, ok := s.currentSpec(nil)
 	var br *buildResult
 	var err error
 	if ok {
-		br, err = s.execBuild(s.stopCtx(), sp, s.cfg.BuildTimeout, "LIVESWAP_PREWARM=1")
+		br, err = s.execBuild(s.stopCtx(), sp, nil, s.cfg.BuildTimeout, "LIVESWAP_PREWARM=1")
 	}
 	row["ms"] = time.Since(start).Milliseconds()
 	if !ok {

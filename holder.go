@@ -122,12 +122,12 @@ func (s *Server) holdToolchain() {
 	}
 	// In project mode nothing is known until the first /apply names the project; that apply runs
 	// this again once it has.
-	sp, ok := s.currentSpec()
+	sp, ok := s.currentSpec(nil)
 	if !ok {
 		return
 	}
 	s.buildMu.Lock()
-	br, err := s.execBuild(s.stopCtx(), sp, s.cfg.BuildTimeout, "LIVESWAP_PREWARM=toolchain")
+	br, err := s.execBuild(s.stopCtx(), sp, nil, s.cfg.BuildTimeout, "LIVESWAP_PREWARM=toolchain")
 	s.buildMu.Unlock()
 	if err != nil {
 		log.Printf("liveswap: toolchain files: %v: %s", err, tail(br.output, 300))

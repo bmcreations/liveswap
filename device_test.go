@@ -154,8 +154,10 @@ func newPhoneRig(t *testing.T, build string) (*rig, *phoneLoupe) {
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() {
 		s.mu.Lock()
-		if s.pumpStop != nil {
-			s.pumpStop()
+		for _, e := range s.launches {
+			if e.pumpStop != nil {
+				e.pumpStop()
+			}
 		}
 		s.mu.Unlock()
 	})
@@ -232,11 +234,11 @@ func TestPushPatchWritesThePatchBeforeTheNotice(t *testing.T) {
 	if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
 		t.Fatalf("%d %v", code, out)
 	}
-	l, _ := g.s.launchRecorded()
+	st := g.s.newest()
 	if err := os.WriteFile(filepath.Join(g.s.patchesDir, "p-3.dylib"), []byte("12345"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.s.pushPatch(t.Context(), l, map[string]any{"seq": float64(3), "name": "p-3.dylib"}, http.Header{}); err != nil {
+	if err := g.s.pushPatch(t.Context(), st, map[string]any{"seq": float64(3), "name": "p-3.dylib"}, http.Header{}); err != nil {
 		t.Fatal(err)
 	}
 	pl.fmu.Lock()
@@ -252,7 +254,7 @@ func TestPushPatchWritesThePatchBeforeTheNotice(t *testing.T) {
 		t.Fatalf("notice %s", b)
 	}
 	for _, name := range []string{"", "../x", "a/b", ".."} {
-		if err := g.s.pushPatch(t.Context(), l, map[string]any{"name": name}, http.Header{}); err == nil {
+		if err := g.s.pushPatch(t.Context(), st, map[string]any{"name": name}, http.Header{}); err == nil {
 			t.Errorf("name %q pushed", name)
 		}
 	}
@@ -319,7 +321,7 @@ func TestApplyOnAPhoneReportsAFailedWrite(t *testing.T) {
 	waitPolling(t, g)
 	// The app went away: loupe no longer finds its container.
 	g.s.mu.Lock()
-	g.s.lastLaunch.Package = "com.gone"
+	g.s.newestLocked().rec.Package = "com.gone"
 	g.s.mu.Unlock()
 	start := time.Now()
 	code, out := post(t, g, phoneTarget)

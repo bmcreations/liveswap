@@ -62,7 +62,7 @@ func TestLaunchSpecReportsAFailedBuild(t *testing.T) {
 func TestBuildsSeeTheLaunchID(t *testing.T) {
 	s := &Server{cfg: Config{BuildCmd: `printf '{"launch":"%s"}\n' "$LIVESWAP_LAUNCH"`, BuildDir: t.TempDir(), BuildTimeout: 10 * time.Second}}
 	launch := func() string {
-		r, err := s.runBuild(context.Background(), 1)
+		r, err := s.runBuild(context.Background(), nil, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -71,13 +71,13 @@ func TestBuildsSeeTheLaunchID(t *testing.T) {
 	if got := launch(); got != "" {
 		t.Errorf("before any /launch-spec: LIVESWAP_LAUNCH=%q, want unset", got)
 	}
-	s.newLaunch()
+	s.newLaunch("")
 	first := launch()
 	if first == "" || launch() != first {
 		t.Errorf("LIVESWAP_LAUNCH changed between builds of one launch: %q", first)
 	}
 	time.Sleep(time.Millisecond)
-	s.newLaunch()
+	s.newLaunch("")
 	if got := launch(); got == first {
 		t.Errorf("LIVESWAP_LAUNCH stayed %q across a new launch", got)
 	}

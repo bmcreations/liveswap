@@ -151,7 +151,10 @@ public final class Liveswap {
             JSONObject attach = new JSONObject();
             try {
                 attach.put("event", "attach").put("ok", true).put("attempt", 1).put("via", "agent")
-                        .put("package", context.getPackageName()).put("startSeq", p.seq);
+                        .put("package", context.getPackageName()).put("startSeq", p.seq)
+                        // pill: PillView draws on API 29 and up only; loupe reads this from
+                        // /status to leave its own pill off.
+                        .put("pill", Build.VERSION.SDK_INT >= 29);
             } catch (JSONException ignored) {
             }
             report(base, attach);

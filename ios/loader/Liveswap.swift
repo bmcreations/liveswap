@@ -161,8 +161,12 @@ enum Liveswap {
             // tokens: this loader has liveswap_token_read, so a patch's view bodies can read a redraw token.
             // uuids: the LC_UUIDs of the app's own images, so the extension can tell whether this is
             // the baseline build its patches are diffed against.
+            // pill: this loader draws liveswap's pill, which it does only over HTTP: the folder a
+            // physical iPhone reads carries no pill. loupe reads it from /status to leave its own off.
+            var drawsPill = false
+            if case .http = source { drawsPill = true }
             await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true,
-                          "uuids": liveswapBundleUUIDs()])
+                          "uuids": liveswapBundleUUIDs(), "pill": drawsPill])
             // Start from the server's counter, as the Android client does:
             // /next?after=0 answers the last notice at once, which would put a
             // patch published before this launch over a freshly built app.

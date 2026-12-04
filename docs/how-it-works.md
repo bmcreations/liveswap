@@ -160,7 +160,7 @@ flowchart TD
     E -->|"failed, timed out or no JSON"| E1["422 buildFailed"]
     E -->|"exit 3 with refused"| F{"Fallback on?"}
     F -->|"no"| F1["422 buildFailed with refused"]
-    F -->|"yes"| G{"Launch through loupe recorded?"}
+    F -->|"yes"| G{"Launch through loupe recorded on this target?"}
     G -->|"no"| G1["409 noLaunch"]
     G -->|"yes"| H{"Full build with LIVESWAP_REBUILD=1"}
     H -->|"failed"| H1["422 rebuildFailed, device and baseline unchanged"]

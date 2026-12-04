@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -59,8 +57,8 @@ func refusal(exitCode int, last string) *refusedError {
 	return &refusedError{n.Refused}
 }
 
-// launchRecord is the last launch loupe asked /launch-spec about: what the fallback installs onto
-// and relaunches. It is kept in launch.json so a restarted server still knows it.
+// launchRecord is the last launch loupe asked /launch-spec about on one target: what the fallback
+// installs onto and relaunches there. It is kept in launches.json so a restarted server still knows it.
 type launchRecord struct {
 	Target   string `json:"target"`
 	Platform string `json:"platform"`
@@ -81,82 +79,44 @@ func (l launchRecord) udid() string {
 	return ""
 }
 
-// savedLaunch is launch.json: the launch record and the launch id /launch-spec handed out for it,
-// so a restarted liveswap keeps the builders' state and the loader's flags for that process.
-type savedLaunch struct {
-	launchRecord
-	Launch string `json:"launch,omitempty"`
-}
-
+// recordLaunch keeps req as the launch on its target. Other targets keep theirs.
 func (s *Server) recordLaunch(req launchSpecRequest) {
 	if req.Package == "" {
 		return
 	}
 	l := launchRecord{Target: req.Target, Platform: req.Platform, Package: req.Package, UDID: req.UDID, Team: req.Team}
 	s.mu.Lock()
-	s.lastLaunch = l
-	id := s.launchID
+	e := s.entryLocked(l.Target)
+	old := e.rec
+	e.rec = l
+	s.recent = l.Target
+	var stop func()
+	if e.pumpStop != nil && l.Platform != "ios-device" {
+		stop, e.pumpStop = e.pumpStop, nil
+	}
+	s.saveLaunchesLocked()
 	s.mu.Unlock()
-	s.launchChanged(l)
-	if s.cfg.DataDir != "" {
-		b, _ := json.Marshal(savedLaunch{l, id})
-		os.WriteFile(filepath.Join(s.cfg.DataDir, "launch.json"), b, 0o644)
+	if stop != nil {
+		stop()
+	}
+	if old.Package != "" {
+		s.launchChanged()
 	}
 }
 
-func (s *Server) loadLaunch() {
-	b, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "launch.json"))
-	if err != nil {
-		return
+// noLaunch is the 409 answer for an apply to target when liveswap has no launch for it. what says
+// what the apply needed the launch for. Building from another target's record would install that
+// target's build, such as a simulator app onto a phone, so it is never used.
+func (s *Server) noLaunch(target, what string) (string, map[string]any) {
+	others := s.launchedTargets()
+	if len(others) == 0 || target == "" {
+		return fmt.Sprintf("%s, and liveswap hasn't seen the app launch through loupe with liveswap: "+
+			"launch it (POST /api/input {\"action\":\"launch\",\"package\":\"<id>\",\"with\":[%q]}), then apply again", what, s.name()), nil
 	}
-	var l savedLaunch
-	if json.Unmarshal(b, &l) == nil && l.Package != "" {
-		s.lastLaunch = l.launchRecord
-		s.launchID = l.Launch
-	}
-}
-
-// loaderState is loader.json: what the app's loader said in its last baseline report, for the
-// launch it came from. A restarted liveswap reads it back only while that launch is still current.
-type loaderState struct {
-	Launch    string   `json:"launch"`
-	WeakCheck bool     `json:"weakCheck"`
-	Tokens    bool     `json:"tokens"`
-	UUIDs     []string `json:"uuids,omitempty"`
-}
-
-func (s *Server) saveLoaderLocked() {
-	if s.cfg.DataDir == "" {
-		return
-	}
-	b, _ := json.Marshal(loaderState{s.launchID, s.weakCheck, s.tokens, s.uuids})
-	os.WriteFile(filepath.Join(s.cfg.DataDir, "loader.json"), b, 0o644)
-}
-
-func (s *Server) loadLoader() {
-	b, err := os.ReadFile(filepath.Join(s.cfg.DataDir, "loader.json"))
-	if err != nil {
-		return
-	}
-	var st loaderState
-	if json.Unmarshal(b, &st) != nil || st.Launch == "" || st.Launch != s.launchID {
-		return
-	}
-	s.weakCheck, s.tokens, s.uuids = st.WeakCheck, st.Tokens, st.UUIDs
-}
-
-// otherTargetMsg is the noLaunch error for an apply to a target the recorded launch wasn't on.
-// Building from that record would install the other target's build, such as a simulator app onto
-// a phone.
-func otherTargetMsg(l launchRecord, target, name string) string {
-	return fmt.Sprintf("the last launch through loupe with %q was %s on %s, not on %s; launch the app on %s through loupe "+
-		"with liveswap, then apply again (liveswap runs on iOS simulators, physical iPhones and Android only)", name, l.Package, l.Target, target, target)
-}
-
-func (s *Server) launchRecorded() (launchRecord, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lastLaunch, s.lastLaunch.Package != ""
+	return fmt.Sprintf("%s, and liveswap has no launch through loupe with %q on %s (it has one on %s); launch the app on %s through loupe "+
+			"with liveswap, then apply again (liveswap runs on iOS simulators, physical iPhones and Android only)",
+			what, s.name(), target, strings.Join(others, ", "), target),
+		map[string]any{"launchedOn": others}
 }
 
 // rebuildPending is set once a fallback's full build has succeeded and cleared once the app it
@@ -165,38 +125,45 @@ func (s *Server) launchRecorded() (launchRecord, bool) {
 func (s *Server) rebuildPending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pending
+	return s.newestLocked().pending
 }
 
-func (s *Server) setRebuildPending(v bool) {
+func (s *Server) rebuildPendingOn(st *targetLaunch) bool {
 	s.mu.Lock()
-	s.pending = v
+	defer s.mu.Unlock()
+	return st.pending
+}
+
+func (s *Server) setRebuildPending(st *targetLaunch, v bool) {
+	s.mu.Lock()
+	st.pending = v
 	s.mu.Unlock()
 }
 
-// expectStart registers interest in the next start report: "baseline" from the iOS loader,
-// "attach" from the Android runtime. Call it before the launch.
-func (s *Server) expectStart() (<-chan map[string]any, func()) {
+// expectStart registers interest in the next start report from st's app: "baseline" from the iOS
+// loader, "attach" from the Android runtime. Call it before the launch.
+func (s *Server) expectStart(st *targetLaunch) (<-chan map[string]any, func()) {
 	ch := make(chan map[string]any, 1)
 	s.mu.Lock()
-	s.startWaiter = ch
+	st.startWaiter = ch
 	s.mu.Unlock()
 	return ch, func() {
 		s.mu.Lock()
-		if s.startWaiter == ch {
-			s.startWaiter = nil
+		if st.startWaiter == ch {
+			st.startWaiter = nil
 		}
 		s.mu.Unlock()
 	}
 }
 
-// waitPollSince waits up to d for a /next that started after t: the relaunched app is listening,
-// so a patch published next is not missed. It gives up quietly; the next apply checks polling.
-func (s *Server) waitPollSince(t time.Time, d time.Duration) {
+// waitPollSince waits up to d for a /next from st's app that started after t: the relaunched app
+// is listening, so a patch published next is not missed. It gives up quietly; the next apply
+// checks polling.
+func (s *Server) waitPollSince(st *targetLaunch, t time.Time, d time.Duration) {
 	end := time.Now().Add(d)
 	for time.Now().Before(end) {
 		s.mu.Lock()
-		ok := s.pollStarted.After(t)
+		ok := st.pollStarted.After(t)
 		s.mu.Unlock()
 		if ok {
 			return
@@ -213,13 +180,13 @@ func (s *Server) waitPollSince(t time.Time, d time.Duration) {
 // It runs detached from the request: once the full build has replaced the builder's baseline,
 // stopping halfway would leave the device on the old build. On success it returns 200 and the
 // fields the answer adds; otherwise the answer's status and body.
-func (s *Server) rebuild(target string, from http.Header, why *refusedError) (int, map[string]any) {
-	return s.fullBuild(target, from, why, "rebuild")
+func (s *Server) rebuild(st *targetLaunch, target string, from http.Header, why *refusedError) (int, map[string]any) {
+	return s.fullBuild(st, target, from, why, "rebuild")
 }
 
 // fullBuild is rebuild's body; kind is what the answer's "fallback" says: "rebuild" for a refused
 // edit, "bootstrap" for an iOS app liveswap had not built yet (see bootstrap).
-func (s *Server) fullBuild(target string, from http.Header, why *refusedError, kind string) (int, map[string]any) {
+func (s *Server) fullBuild(st *targetLaunch, target string, from http.Header, why *refusedError, kind string) (int, map[string]any) {
 	m := map[string]any{"fallback": kind}
 	if why != nil {
 		m["refused"] = why.refused
@@ -232,19 +199,22 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 		}
 		return code, m
 	}
-	l, ok := s.launchRecorded()
-	if !ok {
-		return fail(409, "noLaunch", fmt.Sprintf("the edit needs the app rebuilt and liveswap has no launch to repeat; "+
-			"launch the app through loupe with \"with\":[%q] once, or rebuild, install and launch it by hand", s.name()), nil)
+	l := s.record(st)
+	if l.Package == "" {
+		msg, extra := s.noLaunch(target, "the edit needs the app rebuilt and liveswap has no launch to repeat")
+		if extra == nil {
+			msg += " (or rebuild, install and launch it by hand)"
+		}
+		return fail(409, "noLaunch", msg, extra)
 	}
-	if l.Target != "" && target != l.Target {
-		return fail(409, "noLaunch", otherTargetMsg(l, target, s.name()), map[string]any{"launchedOn": l.Target})
+	if target == "" {
+		target = l.Target
 	}
 	if l.Platform == "revyl-ios" {
 		// Refused before the build: a full build would replace the baseline the installed app matches.
 		return fail(409, "needsUpload", "the edit needs the app rebuilt; "+s.revylUploadMsg(), nil)
 	}
-	sp, ok := s.currentSpec()
+	sp, ok := s.currentSpec(st)
 	if !ok {
 		return fail(409, "noProject", errNoSpec.Error(), nil)
 	}
@@ -258,7 +228,7 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 		timings["waitMs"] = w
 	}
 	t := time.Now()
-	br, err := s.execBuild(ctx, sp, s.cfg.RebuildTimeout, "LIVESWAP_REBUILD=1")
+	br, err := s.execBuild(ctx, sp, st, s.cfg.RebuildTimeout, "LIVESWAP_REBUILD=1")
 	s.buildMu.Unlock()
 	timings["buildMs"] = time.Since(t).Milliseconds()
 	if err != nil {
@@ -271,10 +241,10 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 	if file == "" {
 		return fail(422, "rebuildFailed", "the rebuild printed no install path", map[string]any{"output": br.output})
 	}
-	s.setRebuildPending(true)
+	s.setRebuildPending(st, true)
 
 	// The relaunched app polls /next at once; it shows no pill until the apply has its screenshot.
-	s.holdPill(true)
+	s.holdPill(st, true)
 	t = time.Now()
 	err = s.loupe.install(ctx, target, l.Platform, file, from)
 	timings["installMs"] = time.Since(t).Milliseconds()
@@ -290,7 +260,7 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 			return fail(502, "launchFailed", err.Error(), nil)
 		}
 	}
-	starts, done := s.expectStart()
+	starts, done := s.expectStart(st)
 	defer done()
 	lr, err := s.loupe.input(ctx, target, map[string]any{"action": "launch", "package": l.Package, "with": []string{s.name()}}, from)
 	if err != nil {
@@ -308,12 +278,12 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 		if ms, ok := rep["receivedAt"].(int64); ok {
 			at = time.UnixMilli(ms)
 		}
-		s.waitPollSince(at, 5*time.Second)
+		s.waitPollSince(st, at, 5*time.Second)
 	case <-time.After(s.cfg.RelaunchTimeout):
 		return fail(504, "noStartReport", fmt.Sprintf("the relaunched app sent no start report in %s; is it the debug build, launched with %q?",
 			s.cfg.RelaunchTimeout, s.name()), nil)
 	}
-	s.setRebuildPending(false)
+	s.setRebuildPending(st, false)
 	m["ok"] = true
 	m["state"] = "reset"
 	if kind == "bootstrap" {

@@ -42,7 +42,7 @@ func TestToolchainFilesStayOutOfTheNotice(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		g.s.mu.Lock()
-		b, _ := json.Marshal(g.s.latest)
+		b, _ := json.Marshal(g.s.newestLocked().latest)
 		g.s.mu.Unlock()
 		seen = append(seen, string(b))
 		return fmt.Sprintf(`{"event":"patch","seq":%d,"ok":true}`, seq)

@@ -34,7 +34,7 @@ func TestApplyWaitsForThePrewarm(t *testing.T) {
 	})
 	defer stop()
 	waitPolling(t, g)
-	g.s.newLaunch()
+	g.s.relaunch()
 	g.s.startPrewarm()
 	code, out := post(t, g, "emulator-5554")
 	if code != 200 {
@@ -63,12 +63,12 @@ func TestALaunchDuringAPrewarmGetsItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.newLaunch()
+	s.relaunch()
 	s.startPrewarm()
 	time.Sleep(50 * time.Millisecond)
 	for i := 0; i < 3; i++ { // three launches during the first prewarm: one more run covers them
 		time.Sleep(time.Millisecond)
-		s.newLaunch()
+		s.relaunch()
 		s.startPrewarm()
 	}
 	s.waitPrewarm()

@@ -409,7 +409,7 @@ func baselineDir(p *project) string { return filepath.Join(p.Dir, ".build", "liv
 // against liveswap's own build of the app (ios/builder/baseline.sh), so that build must exist, be
 // of this scheme, and be what the simulator runs: the running app's LC_UUIDs, which its loader
 // reports at start, must include the build's executable and debug dylib.
-func (s *Server) bootstrapReason(p *project) string {
+func (s *Server) bootstrapReason(st *targetLaunch, p *project) string {
 	a, base := p.ios, baselineDir(p)
 	sdk := a.sdk()
 	b, err := os.ReadFile(filepath.Join(base, "baseline-"+sdk+".args"))
@@ -428,8 +428,8 @@ func (s *Server) bootstrapReason(p *project) string {
 		return "liveswap's build of this app is gone from .build/liveswap"
 	}
 	s.mu.Lock()
-	trusted := s.uuidTrust != "" && s.uuidTrust == s.launchID
-	have := slices.Clone(s.uuids)
+	trusted := st.uuidTrust != "" && st.uuidTrust == st.id
+	have := slices.Clone(st.uuids)
 	s.mu.Unlock()
 	if trusted {
 		return ""
@@ -509,11 +509,11 @@ func builtUUIDs(p *project) ([]string, error) {
 	return out, nil
 }
 
-// trustLaunch takes the current launch's app as liveswap's build though its UUIDs don't match, so
+// trustLaunch takes st's current launch's app as liveswap's build though its UUIDs don't match, so
 // a bootstrap that succeeded doesn't repeat on every apply.
-func (s *Server) trustLaunch() {
+func (s *Server) trustLaunch(st *targetLaunch) {
 	s.mu.Lock()
-	s.uuidTrust = s.launchID
+	st.uuidTrust = st.id
 	s.mu.Unlock()
 }
 

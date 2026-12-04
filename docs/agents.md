@@ -33,6 +33,11 @@ against the screen from before your edit. If you call `/begin` and then don't ap
 stays up for loupe's lease, 90 s by default. See
 [`POST /begin`](reference.md#post-begintargetloupe-target-id).
 
+Each target keeps its own launch, so you can apply to apps on two devices in turn; one apply still
+runs at a time across them. `GET /status?target=<id>` (no token) answers whether a target has a
+launch with liveswap (`attached`) and whether its app draws the pill (`pill`); see
+[`GET /status`](reference.md#get-statustargetloupe-target-id).
+
 ## Reading the answer
 
 A 200 means the change is on screen. It carries:
@@ -60,7 +65,7 @@ Every error has `code` and `error`; `error` says what to fix.
 | `ambiguousProject` | Pass one of `candidates` as `project` |
 | `noAppModule`, `noXcodeProject`, `noAppTarget`, `unsupportedProduct` | `project` doesn't build the launched app. Point it at the right directory, or check the app you launched |
 | `noJdk`, `noAndroidSdk`, `noXcodegen`, `xcodegenFailed`, `xcodebuildFailed` | The machine is missing a tool, or the app's build is broken. Tell the user what `error` says; don't retry |
-| `noLaunch` | Launch the app through loupe once, then apply again |
+| `noLaunch` | Launch the app through loupe on this `target` once, then apply again. `launchedOn` lists the targets that have a launch |
 | `appNotPolling` | The app isn't running liveswap's loader or agent. Relaunch it through loupe without `-with none` |
 | `busy` | Another apply is running. Wait for it |
 | `needsUpload` | Revyl iOS: the app needs a new build installed, which liveswap can't do. Tell the user what `error` says |
