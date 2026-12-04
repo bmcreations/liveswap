@@ -5,23 +5,33 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
 import android.view.inspector.WindowInspector;
+import android.animation.Keyframe;
 import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
+import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -73,9 +83,40 @@ final class PillView implements Pill.Shower {
     private static final float GAP_DP = 8;
     /** Below the status bar or the cutout. */
     private static final float TOP_DP = 6;
-    private static final long FADE_IN_MS = 200, FADE_OUT_MS = 250;
+    /** The pill never comes closer than this to the window's sides. */
+    private static final float MARGIN_DP = 16;
+
+    // The pill's motion, all in one place too. With animations off (animator duration scale 0),
+    // every change snaps and the ring stands still.
+    /** A spring in from a little lower and smaller. */
+    private static final long APPEAR_MS = 280;
+    private static final float APPEAR_Y_DP = 8, APPEAR_SCALE = 0.92f;
+    /** An ease-in out to a little lower and smaller. */
+    private static final long DISAPPEAR_MS = 160;
+    private static final float DISAPPEAR_Y_DP = 4, DISAPPEAR_SCALE = 0.96f;
+    /** The width change between states; the appear uses the same spring curve. */
+    private static final long MORPH_MS = 320;
+    private static final TimeInterpolator SPRING = new PathInterpolator(0.34f, 1.3f, 0.64f, 1f);
+    /**
+     * The old text fades out and up, then after a gap the new one fades in from below. One label,
+     * so the two never show at once.
+     */
+    private static final long TEXT_OUT_MS = 90, TEXT_GAP_MS = 60, TEXT_IN_MS = 140;
+    private static final float TEXT_Y_DP = 3;
+    /** The new icon springs in with the new text, overshooting by about 8%. */
+    private static final long ICON_SWAP_MS = 180;
+    private static final float ICON_FROM = 0.6f, ICON_TENSION = 1.5f;
+    /** The check draws on, then the capsule pops. */
+    private static final long CHECK_DRAW_MS = 200;
+    private static final long POP_MS = 240;
+    private static final float POP_SCALE = 1.06f;
+    /** An error nudges the capsule up twice, with the new icon. */
+    private static final long NUDGE_MS = 260;
+    private static final float[] NUDGE_Y_DP = {0, -3, 0, -1.5f, 0};
     /** How long a done or an error pill stays before it goes on its own, however long liveswap allows. */
-    private static final long DONE_MS = 1500, FAILED_MS = 3000;
+    private static final long DWELL_DONE_MS = 1500, DWELL_FAILED_MS = 3000;
+    /** At most one haptic this often. */
+    private static final long HAPTIC_GAP_MS = 1000;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private LinearLayout pill;
@@ -83,8 +124,19 @@ final class PillView implements Pill.Shower {
     private Ring ring;
     private Badge badge;
     private TextView label;
+    private int stroke;
+    private ValueAnimator morph, strokeFade;
+    private ObjectAnimator emphasis;
     /** Bumped by every show, so a timer from an earlier pill leaves a later one alone. */
     private int generation;
+    /**
+     * Bumped by every state change and by a hide, so the second half of an earlier change (the new
+     * text and icon) leaves a later one alone.
+     */
+    private int changes;
+    /** What the pill shows or is changing to; null while it is hidden or going. */
+    private String shownState, shownLine;
+    private long lastHaptic = Long.MIN_VALUE / 2;
 
     /** From the poll thread. A hide blocks until a frame without the pill is drawn. */
     @Override
@@ -115,12 +167,15 @@ final class PillView implements Pill.Shower {
 
     private void hide(final CountDownLatch done) {
         generation++;
+        changes++;
+        shownState = null;
+        shownLine = null;
         if (pill == null || pill.getParent() == null) {
             done.countDown();
             return;
         }
         View root = ((View) pill.getParent());
-        pill.animate().cancel();
+        settle();
         ((ViewGroup) root).removeView(pill);
         // A commit callback fires only for a frame that is drawn, so ask for one.
         root.getViewTreeObserver().registerFrameCommitCallback(new Runnable() {
@@ -137,35 +192,220 @@ final class PillView implements Pill.Shower {
         FrameLayout decor = decor();
         if (decor == null) return;
         if (pill == null) make(decor.getContext());
-        label.setText(p.line());
+        boolean still = !ValueAnimator.areAnimatorsEnabled();
+        String line = p.line();
+        String from = pill.getParent() == decor ? shownState : null;
+        boolean changed = from == null || !from.equals(p.state) || !line.equals(shownLine);
+        shownState = p.state;
+        shownLine = line;
+        if (from == null) appear(decor, p, line, still);
+        else if (changed) change(p, line, still);
+        if (!p.state.equals(from) && !p.state.equals("working")) buzz(p.state.equals("done"));
         boolean working = p.state.equals("working"), ok = p.state.equals("done");
-        background.setStroke(STROKE_PX, working ? (p.accent != 0 ? p.accent : STROKE_WORKING) : ok ? STROKE_DONE : STROKE_ERROR);
-        ring.setVisibility(working ? View.VISIBLE : View.GONE);
-        ring.spin(working);
-        badge.setVisibility(working ? View.GONE : View.VISIBLE);
-        badge.set(ok);
-        if (pill.getParent() != decor) {
-            if (pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-            lp.topMargin = top(decor) + dp(decor.getContext(), TOP_DP);
-            pill.setAlpha(0f);
-            decor.addView(pill, lp);
-            pill.animate().alpha(1f).setDuration(FADE_IN_MS).start();
-        }
         main.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (shown != generation || pill == null || pill.getParent() == null) return;
-                pill.animate().alpha(0f).setDuration(FADE_OUT_MS).withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (shown == generation && pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
-                    }
-                }).start();
+                if (shown == generation && shownState != null) disappear(shown);
             }
-        }, working ? p.ttlMs : Math.min(p.ttlMs, ok ? DONE_MS : FAILED_MS));
+        }, working ? p.ttlMs : Math.min(p.ttlMs, ok ? DWELL_DONE_MS : DWELL_FAILED_MS));
+    }
+
+    private void appear(FrameLayout decor, Pill p, String line, boolean still) {
+        changes++;
+        settle();
+        if (pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
+        Context c = decor.getContext();
+        setStroke(p, false);
+        setContent(decor, p, line, still);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                width(decor, line), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = top(decor) + dp(c, TOP_DP);
+        decor.addView(pill, lp);
+        if (still) return;
+        pill.setAlpha(0f);
+        pill.setScaleX(APPEAR_SCALE);
+        pill.setScaleY(APPEAR_SCALE);
+        pill.setTranslationY(dp(c, APPEAR_Y_DP));
+        pill.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(APPEAR_MS).setInterpolator(SPRING).start();
+    }
+
+    private void disappear(final int shown) {
+        shownState = null;
+        shownLine = null;
+        final Runnable gone = new Runnable() {
+            @Override
+            public void run() {
+                if (shown == generation && pill.getParent() != null) ((ViewGroup) pill.getParent()).removeView(pill);
+            }
+        };
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            gone.run();
+            return;
+        }
+        pill.animate().alpha(0f).scaleX(DISAPPEAR_SCALE).scaleY(DISAPPEAR_SCALE)
+                .translationY(dp(pill.getContext(), DISAPPEAR_Y_DP))
+                .setDuration(DISAPPEAR_MS).setInterpolator(new AccelerateInterpolator()).withEndAction(gone).start();
+    }
+
+    /**
+     * Changes a showing pill in place: the width moves to the new content's while the old text goes,
+     * then the new text and icon come in, then a done pill pops or an error nudges.
+     */
+    private void change(final Pill p, final String line, boolean still) {
+        final int change = ++changes;
+        final FrameLayout decor = (FrameLayout) pill.getParent();
+        final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pill.getLayoutParams();
+        int to = width(decor, line);
+        if (morph != null) morph.cancel();
+        if (still) {
+            setStroke(p, false);
+            setContent(decor, p, line, true);
+            lp.width = to;
+            pill.setLayoutParams(lp);
+            return;
+        }
+        setStroke(p, true);
+        morph = ValueAnimator.ofInt(lp.width > 0 ? lp.width : pill.getWidth(), to);
+        morph.setDuration(MORPH_MS);
+        morph.setInterpolator(SPRING);
+        morph.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator a) {
+                lp.width = (Integer) a.getAnimatedValue();
+                pill.setLayoutParams(lp);
+            }
+        });
+        morph.start();
+        final Context c = pill.getContext();
+        label.animate().alpha(0f).translationY(-dp(c, TEXT_Y_DP))
+                .setDuration(TEXT_OUT_MS).setInterpolator(new AccelerateInterpolator()).start();
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (change != changes) return;
+                boolean working = p.state.equals("working"), ok = p.state.equals("done");
+                boolean iconChanged = working != (ring.getVisibility() == View.VISIBLE) || (!working && badge.ok != ok);
+                setContent(decor, p, line, false);
+                label.setAlpha(0f);
+                label.setTranslationY(dp(c, TEXT_Y_DP));
+                label.animate().alpha(1f).translationY(0f)
+                        .setDuration(TEXT_IN_MS).setInterpolator(new DecelerateInterpolator()).start();
+                if (!iconChanged) return;
+                View icon = working ? ring : badge;
+                icon.setScaleX(ICON_FROM);
+                icon.setScaleY(ICON_FROM);
+                icon.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(ICON_SWAP_MS).setInterpolator(new OvershootInterpolator(ICON_TENSION)).start();
+                if (ok) {
+                    badge.drawOn();
+                    main.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (change == changes) emphasise(POP_MS, PropertyValuesHolder.ofKeyframe(View.SCALE_X, pop()),
+                                    PropertyValuesHolder.ofKeyframe(View.SCALE_Y, pop()));
+                        }
+                    }, CHECK_DRAW_MS);
+                } else if (!working) {
+                    Keyframe[] k = new Keyframe[NUDGE_Y_DP.length];
+                    for (int i = 0; i < k.length; i++) k[i] = Keyframe.ofFloat(i / (k.length - 1f), dp(c, NUDGE_Y_DP[i]));
+                    emphasise(NUDGE_MS, PropertyValuesHolder.ofKeyframe(View.TRANSLATION_Y, k));
+                }
+            }
+        }, TEXT_OUT_MS + TEXT_GAP_MS);
+    }
+
+    private static Keyframe[] pop() {
+        return new Keyframe[] {Keyframe.ofFloat(0f, 1f), Keyframe.ofFloat(0.4f, POP_SCALE), Keyframe.ofFloat(1f, 1f)};
+    }
+
+    /** A pop or a nudge: it moves the capsule's drawing only, never the layout. */
+    private void emphasise(long ms, PropertyValuesHolder... values) {
+        if (emphasis != null) emphasis.cancel();
+        emphasis = ObjectAnimator.ofPropertyValuesHolder(pill, values);
+        emphasis.setDuration(ms);
+        emphasis.start();
+    }
+
+    /** Stops every animation and puts the pill back at rest. */
+    private void settle() {
+        for (View v : new View[] {pill, label, ring, badge}) {
+            v.animate().cancel();
+            v.setAlpha(1f);
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+            v.setTranslationY(0f);
+        }
+        for (android.animation.Animator a : new android.animation.Animator[] {morph, strokeFade, emphasis}) {
+            if (a != null) a.cancel();
+        }
+        badge.stopDrawing();
+    }
+
+    /** The text and the icon, with no animation of their own. */
+    private void setContent(View decor, Pill p, String line, boolean still) {
+        label.animate().cancel();
+        label.setText(line);
+        label.setAlpha(1f);
+        label.setTranslationY(0f);
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) label.getLayoutParams();
+        lp.width = width(decor, line) - fixed(decor.getContext());
+        label.setLayoutParams(lp);
+        boolean working = p.state.equals("working");
+        for (View v : new View[] {ring, badge}) {
+            v.animate().cancel();
+            v.setScaleX(1f);
+            v.setScaleY(1f);
+        }
+        ring.setVisibility(working ? View.VISIBLE : View.GONE);
+        ring.spin(working && !still);
+        badge.setVisibility(working ? View.GONE : View.VISIBLE);
+        if (!working) badge.set(p.state.equals("done"));
+    }
+
+    private void setStroke(Pill p, boolean animated) {
+        int to = p.state.equals("working") ? (p.accent != 0 ? p.accent : STROKE_WORKING)
+                : p.state.equals("done") ? STROKE_DONE : STROKE_ERROR;
+        if (strokeFade != null) strokeFade.cancel();
+        if (!animated || to == stroke) {
+            stroke = to;
+            background.setStroke(STROKE_PX, to);
+            return;
+        }
+        strokeFade = ValueAnimator.ofArgb(stroke, to);
+        strokeFade.setDuration(MORPH_MS);
+        strokeFade.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator a) {
+                stroke = (Integer) a.getAnimatedValue();
+                background.setStroke(STROKE_PX, stroke);
+            }
+        });
+        strokeFade.start();
+    }
+
+    /** The capsule's padding, icon and gap: everything but the text. */
+    private static int fixed(Context c) {
+        return 2 * dp(c, PAD_X_DP) + dp(c, ICON_DP) + dp(c, GAP_DP);
+    }
+
+    /** The capsule's width for {@code line}, up to the window's width less the margins. */
+    private int width(View decor, String line) {
+        Context c = decor.getContext();
+        int frame = decor.getWidth() > 0 ? decor.getWidth() : c.getResources().getDisplayMetrics().widthPixels;
+        int text = (int) Math.ceil(label.getPaint().measureText(line));
+        return Math.min(fixed(c) + text, frame - 2 * dp(c, MARGIN_DP));
+    }
+
+    /** CONFIRM or REJECT (API 30), else VIRTUAL_KEY or LONG_PRESS, at most one a second. An emulator has none. */
+    private void buzz(boolean ok) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastHaptic < HAPTIC_GAP_MS) return;
+        lastHaptic = now;
+        int kind = Build.VERSION.SDK_INT >= 30
+                ? (ok ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.REJECT)
+                : (ok ? HapticFeedbackConstants.VIRTUAL_KEY : HapticFeedbackConstants.LONG_PRESS);
+        pill.performHapticFeedback(kind);
     }
 
     /** The decor view of the activity window that has focus, else the last one shown. */
@@ -205,7 +445,7 @@ final class PillView implements Pill.Shower {
         pill.setElevation(dp(c, ELEVATION_DP));
         pill.setOutlineAmbientShadowColor(SHADOW);
         pill.setOutlineSpotShadowColor(SHADOW);
-        // The content is clipped to the capsule, so text never spills past the edge.
+        // The content is clipped to the capsule, so text never spills past the edge while the width moves.
         pill.setClipToOutline(true);
         pill.setClickable(false);
         pill.setFocusable(false);
@@ -275,7 +515,12 @@ final class PillView implements Pill.Shower {
         private final Paint disc = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mark = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
+        private final Path part = new Path();
+        private final PathMeasure measure = new PathMeasure();
         private boolean ok = true;
+        /** How much of the mark is drawn, while it draws on. */
+        private float drawn = 1f;
+        private ValueAnimator drawing;
 
         Badge(Context c) {
             super(c);
@@ -288,7 +533,30 @@ final class PillView implements Pill.Shower {
 
         void set(boolean ok) {
             this.ok = ok;
+            stopDrawing();
             invalidate();
+        }
+
+        /** Draws the mark on from nothing. */
+        void drawOn() {
+            stopDrawing();
+            drawing = ValueAnimator.ofFloat(0f, 1f);
+            drawing.setDuration(CHECK_DRAW_MS);
+            drawing.setInterpolator(new DecelerateInterpolator());
+            drawing.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator a) {
+                    drawn = (Float) a.getAnimatedValue();
+                    invalidate();
+                }
+            });
+            drawing.start();
+        }
+
+        void stopDrawing() {
+            if (drawing != null) drawing.cancel();
+            drawing = null;
+            drawn = 1f;
         }
 
         @Override
@@ -308,7 +576,14 @@ final class PillView implements Pill.Shower {
                 path.moveTo(8f * s, 11.5f * s);
                 path.lineTo(8f * s, 11.6f * s);
             }
-            canvas.drawPath(path, mark);
+            if (drawn >= 1f) {
+                canvas.drawPath(path, mark);
+                return;
+            }
+            measure.setPath(path, false);
+            part.reset();
+            measure.getSegment(0, measure.getLength() * drawn, part, true);
+            canvas.drawPath(part, mark);
         }
     }
 

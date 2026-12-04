@@ -995,11 +995,45 @@ func liveswapBundleUUIDs() -> [String] {
         static let top: CGFloat = 6
         /// The pill never comes closer than this to the screen's sides.
         static let margin: CGFloat = 16
-        static let fadeIn: TimeInterval = 0.2
-        static let fadeOut: TimeInterval = 0.25
+    }
+
+    /// The pill's motion, all in one place too. With Reduce Motion on, a state change is a short
+    /// cross-fade instead, the width snaps, and the ring stands still.
+    enum Motion {
+        /// A spring in from a little lower and smaller.
+        static let appear: TimeInterval = 0.28
+        static let appearY: CGFloat = 8
+        static let appearScale: CGFloat = 0.92
+        /// An ease-in out to a little lower and smaller.
+        static let disappear: TimeInterval = 0.16
+        static let disappearY: CGFloat = 4
+        static let disappearScale: CGFloat = 0.96
+        /// The width change between states, a spring; the appear uses the same damping.
+        static let morph: TimeInterval = 0.32
+        static let damping: CGFloat = 0.82
+        /// The old text fades out and up, then after a gap the new one fades in from below. One
+        /// label, so the two never show at once.
+        static let textOut: TimeInterval = 0.09
+        static let textGap: TimeInterval = 0.06
+        static let textIn: TimeInterval = 0.14
+        static let textY: CGFloat = 3
+        /// The new icon springs in with the new text, overshooting by about 8%.
+        static let iconSwap: TimeInterval = 0.18
+        static let iconFrom: CGFloat = 0.6
+        static let iconDamping: CGFloat = 0.63
+        /// The check draws on, then the capsule pops.
+        static let checkDraw: CFTimeInterval = 0.2
+        static let pop: CFTimeInterval = 0.24
+        static let popScale: CGFloat = 1.06
+        /// An error nudges the capsule up twice, with the new icon.
+        static let nudge: CFTimeInterval = 0.26
+        static let nudgeY: [CGFloat] = [0, -3, 0, -1.5, 0]
+        static let crossFade: TimeInterval = 0.12
         /// How long a done or an error pill stays before it goes on its own, however long liveswap allows.
-        static let doneMs = 1500
-        static let failedMs = 3000
+        static let dwellDoneMs = 1500
+        static let dwellFailedMs = 3000
+        /// At most one haptic this often.
+        static let hapticGap: CFTimeInterval = 1
     }
 
     private static var window: Window?
@@ -1010,47 +1044,213 @@ func liveswapBundleUUIDs() -> [String] {
     private static let badge = Badge()
     /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
     private static var generation = 0
+    /// Bumped by every state change and by a hide, so the second half of an earlier change (the new
+    /// text and icon) leaves a later one alone.
+    private static var changes = 0
+    /// What the pill shows or is changing to; nil while it is hidden or going.
+    private static var shownState: LiveswapPill.State?
+    private static var shownLine: String?
+    private static var lastHaptic = -CFTimeInterval.infinity
 
     /// Shows `pill`, or hides the pill when it is nil. A nil comes with a patch notice: the pill
-    /// goes at once, with no fade, and the frame without it is committed before this returns, so
-    /// the screenshots liveswap takes after the patch never show it.
+    /// goes at once, with no animation, and the frame without it is committed before this returns,
+    /// so the screenshots liveswap takes after the patch never show it.
     static func show(_ pill: LiveswapPill?) {
         generation += 1
         guard let pill else {
-            if let window, !window.isHidden {
-                window.layer.removeAllAnimations()
-                window.alpha = 0
-                window.isHidden = true
-                CATransaction.flush()
-            }
+            hideNow()
             return
         }
         guard let window = window ?? make() else { return }
-        label.text = pill.line
-        capsule.layer.borderColor = (pill.state == .working ? pill.accent.map { UIColor(rgb: $0) } ?? Look.strokeWorking
-                                     : pill.state == .done ? Look.strokeDone : Look.strokeError).cgColor
-        ring.isHidden = pill.state != .working
-        if pill.state == .working { ring.spin() } else { ring.stop() }
-        badge.isHidden = pill.state == .working
-        if pill.state != .working { badge.set(pill.state == .done ? .check : .bang) }
-        place(window)
-        if window.isHidden {
-            window.alpha = 0
-            window.isHidden = false
-            UIView.animate(withDuration: Look.fadeIn) { window.alpha = 1 }
+        let still = UIAccessibility.isReduceMotionEnabled
+        let from = shownState
+        let changed = from != pill.state || shownLine != pill.line
+        shownState = pill.state
+        shownLine = pill.line
+        if from == nil {
+            changes += 1
+            setStroke(pill, animated: false)
+            setContent(pill, still: still)
+            place(window, width: width(of: pill.line))
+            appear(window, still: still)
+        } else if changed {
+            change(to: pill, still: still)
+        }
+        if from != pill.state {
+            switch pill.state {
+            case .working: break
+            case .done: buzz(.success)
+            case .error: buzz(.error)
+            }
         }
         let shown = generation
         let ttl = switch pill.state {
         case .working: pill.ttlMs
-        case .done: min(pill.ttlMs, Look.doneMs)
-        case .error: min(pill.ttlMs, Look.failedMs)
+        case .done: min(pill.ttlMs, Motion.dwellDoneMs)
+        case .error: min(pill.ttlMs, Motion.dwellFailedMs)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ttl)) {
-            guard shown == generation, let window = LiveswapPillView.window, !window.isHidden else { return }
-            UIView.animate(withDuration: Look.fadeOut, animations: { window.alpha = 0 }) { _ in
-                if shown == generation { window.isHidden = true }
+            guard shown == generation, shownState != nil else { return }
+            disappear(shown)
+        }
+    }
+
+    private static func hideNow() {
+        changes += 1
+        shownState = nil
+        shownLine = nil
+        guard let window, !window.isHidden else { return }
+        for l in [capsule.layer, label.layer, ring.layer, badge.layer, badge.mark] { l.removeAllAnimations() }
+        window.isHidden = true
+        CATransaction.flush()
+    }
+
+    private static func appear(_ window: Window, still: Bool) {
+        capsule.layer.removeAllAnimations()
+        capsule.alpha = 0
+        capsule.transform = still ? .identity
+            : CGAffineTransform(translationX: 0, y: Motion.appearY).scaledBy(x: Motion.appearScale, y: Motion.appearScale)
+        window.isHidden = false
+        if still {
+            UIView.animate(withDuration: Motion.crossFade) { capsule.alpha = 1 }
+        } else {
+            UIView.animate(withDuration: Motion.appear, delay: 0, usingSpringWithDamping: Motion.damping,
+                           initialSpringVelocity: 0, options: []) {
+                capsule.alpha = 1
+                capsule.transform = .identity
             }
         }
+    }
+
+    private static func disappear(_ shown: Int) {
+        shownState = nil
+        shownLine = nil
+        let done: (Bool) -> Void = { _ in if shown == generation { window?.isHidden = true } }
+        if UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: Motion.crossFade, animations: { capsule.alpha = 0 }, completion: done)
+        } else {
+            UIView.animate(withDuration: Motion.disappear, delay: 0, options: [.curveEaseIn, .beginFromCurrentState],
+                           animations: {
+                capsule.alpha = 0
+                capsule.transform = CGAffineTransform(translationX: 0, y: Motion.disappearY)
+                    .scaledBy(x: Motion.disappearScale, y: Motion.disappearScale)
+            }, completion: done)
+        }
+    }
+
+    /// Changes a showing pill in place: the width moves to the new content's while the old text
+    /// goes, then the new text and icon come in, then a done pill pops or an error nudges.
+    private static func change(to pill: LiveswapPill, still: Bool) {
+        changes += 1
+        let change = changes
+        let width = width(of: pill.line)
+        setStroke(pill, animated: !still)
+        if still {
+            UIView.transition(with: capsule, duration: Motion.crossFade, options: [.transitionCrossDissolve]) {
+                resize(width)
+                setContent(pill, still: true)
+            }
+            return
+        }
+        UIView.animate(withDuration: Motion.morph, delay: 0, usingSpringWithDamping: Motion.damping,
+                       initialSpringVelocity: 0, options: [.beginFromCurrentState]) { resize(width) }
+        UIView.animate(withDuration: Motion.textOut, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+            label.alpha = 0
+            label.transform = CGAffineTransform(translationX: 0, y: -Motion.textY)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.textOut + Motion.textGap) {
+            guard change == changes else { return }
+            let iconChanged = (pill.state == .working) == ring.isHidden || badge.kind != kind(pill.state)
+            UIView.performWithoutAnimation {
+                setContent(pill, still: false)
+                label.alpha = 0
+                label.transform = CGAffineTransform(translationX: 0, y: Motion.textY)
+            }
+            UIView.animate(withDuration: Motion.textIn, delay: 0, options: [.curveEaseOut]) {
+                label.alpha = 1
+                label.transform = .identity
+            }
+            guard iconChanged else { return }
+            let icon: UIView = pill.state == .working ? ring : badge
+            icon.transform = CGAffineTransform(scaleX: Motion.iconFrom, y: Motion.iconFrom)
+            UIView.animate(withDuration: Motion.iconSwap, delay: 0, usingSpringWithDamping: Motion.iconDamping,
+                           initialSpringVelocity: 0, options: []) { icon.transform = .identity }
+            switch pill.state {
+            case .working: break
+            case .done:
+                badge.drawOn()
+                DispatchQueue.main.asyncAfter(deadline: .now() + Motion.checkDraw) {
+                    if change == changes { emphasise("transform.scale", [1, Motion.popScale, 1], [0, 0.4, 1], Motion.pop) }
+                }
+            case .error:
+                emphasise("transform.translation.y", Motion.nudgeY, [0, 0.25, 0.5, 0.75, 1], Motion.nudge)
+            }
+        }
+    }
+
+    /// A pop or a nudge: it moves the capsule's layer only, never the layout.
+    private static func emphasise(_ keyPath: String, _ values: [CGFloat], _ times: [NSNumber], _ duration: CFTimeInterval) {
+        let a = CAKeyframeAnimation(keyPath: keyPath)
+        a.values = values
+        a.keyTimes = times
+        a.duration = duration
+        a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        capsule.layer.add(a, forKey: "emphasis")
+    }
+
+    private static func kind(_ state: LiveswapPill.State) -> Badge.Kind? {
+        switch state {
+        case .working: nil
+        case .done: .check
+        case .error: .bang
+        }
+    }
+
+    /// The text and the icon, with no animation of their own.
+    private static func setContent(_ pill: LiveswapPill, still: Bool) {
+        label.text = pill.line
+        label.alpha = 1
+        label.transform = .identity
+        layoutLabel()
+        ring.transform = .identity
+        badge.transform = .identity
+        if let kind = kind(pill.state) {
+            ring.stop()
+            ring.isHidden = true
+            badge.set(kind)
+            badge.isHidden = false
+        } else {
+            badge.isHidden = true
+            ring.isHidden = false
+            if still { ring.stop() } else { ring.spin() }
+        }
+    }
+
+    private static func setStroke(_ pill: LiveswapPill, animated: Bool) {
+        let color = switch pill.state {
+        case .working: pill.accent.map { UIColor(rgb: $0) } ?? Look.strokeWorking
+        case .done: Look.strokeDone
+        case .error: Look.strokeError
+        }
+        let to = color.cgColor
+        if animated, let from = capsule.layer.presentation()?.borderColor ?? capsule.layer.borderColor {
+            let a = CABasicAnimation(keyPath: "borderColor")
+            a.fromValue = from
+            a.toValue = to
+            a.duration = Motion.morph
+            capsule.layer.add(a, forKey: "stroke")
+        }
+        capsule.layer.borderColor = to
+    }
+
+    /// A UINotificationFeedbackGenerator haptic, at most one a second. A simulator has none.
+    private static func buzz(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        #if !targetEnvironment(simulator)
+        let now = CACurrentMediaTime()
+        guard now - lastHaptic >= Motion.hapticGap else { return }
+        lastHaptic = now
+        UINotificationFeedbackGenerator().notificationOccurred(type)
+        #endif
     }
 
     private static func scene() -> UIWindowScene? {
@@ -1072,12 +1272,13 @@ func liveswapBundleUUIDs() -> [String] {
         capsule.layer.shadowOpacity = Look.shadowOpacity
         capsule.layer.shadowOffset = CGSize(width: 0, height: Look.shadowY)
         capsule.layer.shadowRadius = Look.shadowBlur / 2
-        // The capsule's content is clipped to it, so text never spills past the edge; the capsule
-        // itself isn't, or the clip would cut its shadow off.
+        // The capsule's content is clipped to it, so text never spills past the edge while the width
+        // moves; the capsule itself isn't, or the clip would cut its shadow off.
         clip.clipsToBounds = true
         label.font = Look.font
         label.textColor = Look.text
         label.lineBreakMode = .byTruncatingTail
+        label.contentMode = .left
         window.addSubview(capsule)
         capsule.addSubview(clip)
         for v in [ring, badge, label] as [UIView] { clip.addSubview(v) }
@@ -1089,31 +1290,45 @@ func liveswapBundleUUIDs() -> [String] {
     /// The capsule's height: the text's line or the icon, whichever is taller, and the padding.
     static var height: CGFloat { ceil(max(Look.font.lineHeight, Look.icon)) + 2 * Look.padY }
 
-    /// Sizes the capsule to its text and puts it centred just under the status bar or the island.
-    private static func place(_ window: Window) {
+    /// The capsule's width for `line`, up to the screen's width less the margins.
+    private static func width(of line: String) -> CGFloat {
+        let screen = window?.windowScene?.coordinateSpace.bounds.width ?? 390
+        let text = (line as NSString).size(withAttributes: [.font: Look.font]).width
+        return min(ceil(2 * Look.padX + Look.icon + Look.gap + text), screen - 2 * Look.margin)
+    }
+
+    /// Puts the capsule centred just under the status bar or the island.
+    private static func place(_ window: Window, width: CGFloat) {
         guard let scene = window.windowScene else { return }
         let bounds = scene.coordinateSpace.bounds
         let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
-        // A band across the top, with room around the capsule for its shadow.
+        // A band across the top, with room around the capsule for its shadow and its pop.
         window.frame = CGRect(x: 0, y: top + Look.top - 4, width: bounds.width, height: height + 12)
-        let width = min(ceil(2 * Look.padX + Look.icon + Look.gap + label.intrinsicContentSize.width),
-                        bounds.width - 2 * Look.margin)
-        capsule.frame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: 4, width: width, height: height)
-        layout()
+        capsule.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        capsule.center = CGPoint(x: (bounds.width / 2).rounded(), y: 4 + height / 2)
+        resize(width)
     }
 
-    /// Lays the capsule's content out for its current width.
-    private static func layout() {
+    /// Sets the capsule's width, keeping its centre, and lays its frame and icon out for it. The
+    /// label is laid out on its own, when its text changes, so a moving width never stretches it.
+    private static func resize(_ width: CGFloat) {
+        capsule.bounds.size.width = width
         let b = capsule.bounds
         capsule.layer.cornerRadius = b.height / 2
-        capsule.layer.shadowPath = UIBezierPath(roundedRect: b, cornerRadius: b.height / 2).cgPath
         clip.frame = b
         clip.layer.cornerRadius = b.height / 2
         let icon = CGRect(x: Look.padX, y: (b.height - Look.icon) / 2, width: Look.icon, height: Look.icon)
-        ring.frame = icon
-        badge.frame = icon
-        let x = icon.maxX + Look.gap
-        label.frame = CGRect(x: x, y: 0, width: max(0, b.width - x - Look.padX), height: b.height)
+        ring.bounds = CGRect(origin: .zero, size: icon.size)
+        ring.center = CGPoint(x: icon.midX, y: icon.midY)
+        badge.bounds = ring.bounds
+        badge.center = ring.center
+    }
+
+    private static func layoutLabel() {
+        let x = Look.padX + Look.icon + Look.gap
+        let width = max(0, width(of: label.text ?? "") - x - Look.padX)
+        label.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        label.center = CGPoint(x: x + width / 2, y: height / 2)
     }
 
     /// The working pill's spinner: a track ring with a short arc going round it.
@@ -1158,7 +1373,7 @@ func liveswapBundleUUIDs() -> [String] {
         enum Kind { case check, bang }
         private let disc = CAShapeLayer()
         let mark = CAShapeLayer()
-        private var kind = Kind.check
+        private(set) var kind: Kind?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1171,6 +1386,16 @@ func liveswapBundleUUIDs() -> [String] {
             layer.addSublayer(mark)
         }
         required init?(coder: NSCoder) { nil }
+
+        /// Draws the mark on from nothing.
+        func drawOn() {
+            let a = CABasicAnimation(keyPath: "strokeEnd")
+            a.fromValue = 0
+            a.toValue = 1
+            a.duration = Motion.checkDraw
+            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            mark.add(a, forKey: "draw")
+        }
 
         func set(_ kind: Kind) {
             self.kind = kind
@@ -1186,7 +1411,7 @@ func liveswapBundleUUIDs() -> [String] {
             // Drawn on a 16-point grid, scaled to the icon.
             let s = bounds.width / 16
             let p = UIBezierPath()
-            switch kind {
+            switch kind ?? .check {
             case .check:
                 p.move(to: CGPoint(x: 4.6 * s, y: 8.3 * s))
                 p.addLine(to: CGPoint(x: 7 * s, y: 10.6 * s))

@@ -47,6 +47,8 @@
 - No pill on a physical iPhone (the run-folder loader) or on Android below API 29, where the
   runtime has no public way to find the activity's window.
 - On a Revyl simulator the pill hasn't been tried.
+- The pill's haptics haven't been felt: they need an Android phone, and a physical iPhone has no
+  pill yet. Its Reduce Motion and animator-scale-0 paths haven't run on a device.
 - `/begin`'s before-shot is kept until the next `/apply` on that target. After a long edit, the
   screen may have changed for another reason, so `changed` can be noisy; `beforeShot.ageMs` says
   how old the shot was.

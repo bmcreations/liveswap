@@ -489,9 +489,22 @@ later. There it is marked not important for accessibility and not visible to the
 uiautomator's tree dumps ask for views that aren't important, but both skip one that isn't visible.
 A Revyl build links the same loader.
 
-Its look is the Lens design: the same dark capsule over light and dark apps. Its colours, sizes,
-font and timings are kept in one block in each loader: `LiveswapPillView.Look` in
-`ios/loader/Liveswap.swift` and the constants at the top of `PillView.java`.
+Its look is the Lens design: the same dark capsule over light and dark apps. It springs in from a
+little lower and smaller and eases out. A state change keeps the same capsule: its width moves to
+fit the new text, the old text fades out before the new one fades in with its icon, and the outline
+fades to the new colour. The check draws on and the capsule pops; an error nudges it up twice. A
+patch still takes the pill down at once, with no animation. With Reduce Motion on iOS, or animator
+duration scale 0 on Android, the ring stands still, the width snaps and a change is a short
+cross-fade on iOS or immediate on Android.
+
+On a phone in hand, a done pill plays the success haptic and an error the error one: iOS's
+`UINotificationFeedbackGenerator`, and Android's `CONFIRM` or `REJECT` (`VIRTUAL_KEY` or
+`LONG_PRESS` below API 30). At most one a second, none while working, and the system's haptics
+setting applies. Simulators, emulators and Revyl devices have none.
+
+Its colours, sizes and font are kept in one block in each loader and its timings in another:
+`LiveswapPillView.Look` and `LiveswapPillView.Motion` in `ios/loader/Liveswap.swift`, and the
+constants at the top of `PillView.java`.
 
 ## Rebuild fallback
 
