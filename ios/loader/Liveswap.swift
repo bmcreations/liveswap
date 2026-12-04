@@ -73,7 +73,7 @@ enum Liveswap {
         var redraw = tokens != nil ? "token" : LiveswapGraph.available ? "graph" : "fallback"
         var windows: [UIWindow] = []
         for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
-            windows += scene.windows
+            windows += scene.windows.filter { !($0 is LiveswapPillView.Window) }
         }
         let held = LiveswapScroll.hold(windows)
         LiveswapTokens.reads = [:]
@@ -169,9 +169,11 @@ enum Liveswap {
             // The folder has no counter; its notices carry the launch id instead.
             guard case .http(let base) = source else { return await runFolder() }
             var seq = await startSeq(base)
+            // pill: the seq of the last pill this loader was handed (`LiveswapPill`); 0 asks for the current one.
+            var pillSeq = 0
             while true {
                 let query = launch.flatMap { $0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) }.map { "&launch=\($0)" } ?? ""
-                guard let url = URL(string: base + "/next?after=\(seq)" + query) else { return }
+                guard let url = URL(string: base + "/next?after=\(seq)&pill=\(pillSeq)" + query) else { return }
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 40
                 let data: Data, resp: URLResponse
@@ -182,9 +184,16 @@ enum Liveswap {
                 }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 204 { continue }
-                guard status == 200,
-                      let notice = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let next = notice["seq"] as? Int else {
+                let notice = status == 200 ? (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] : nil
+                // The pill comes first: a patch notice carries pill null, and the pill must be off the
+                // screen before the patch lands and liveswap starts taking screenshots.
+                let pill = notice.flatMap(LiveswapPill.read)
+                if let pill {
+                    pillSeq = pill.seq
+                    await LiveswapPillView.show(pill.pill)
+                }
+                guard let notice, let next = notice["seq"] as? Int else {
+                    if pill != nil { continue }  // only the pill changed
                     NSLog("liveswap: unexpected /next reply %d", status)
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     continue
@@ -933,4 +942,119 @@ func liveswapBundleUUIDs() -> [String] {
         }
     }
     return out
+}
+
+/// Draws `LiveswapPill` over the app: "Claude is making changes…" with a spinner while an agent
+/// edits, a check and how fast the change reached the screen when it lands, a cross when it fails.
+///
+/// The pill has its own window above the app's. The window never becomes key, answers no touches
+/// (`hitTest` is nil, so a tap on the pill reaches the app under it), and hides itself from
+/// accessibility, so loupe's UI tree and VoiceOver see the app alone. It has no root view controller,
+/// so the app keeps the status bar. `Liveswap.refresh` leaves it out of the windows it redraws.
+@MainActor enum LiveswapPillView {
+    final class Window: UIWindow {
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override var canBecomeKey: Bool { false }
+    }
+
+    private static var window: Window?
+    private static let label = UILabel()
+    private static let spinner = UIActivityIndicatorView(style: .medium)
+    private static let icon = UIImageView()
+    /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
+    private static var generation = 0
+
+    private static let purple = UIColor(red: 0.42, green: 0.27, blue: 0.95, alpha: 1)
+
+    /// Shows `pill`, or hides the pill when it is nil. A nil comes with a patch notice: the pill
+    /// goes at once, with no fade, and the frame without it is committed before this returns, so
+    /// the screenshots liveswap takes after the patch never show it.
+    static func show(_ pill: LiveswapPill?) {
+        generation += 1
+        guard let pill else {
+            if let window, !window.isHidden {
+                window.layer.removeAllAnimations()
+                window.alpha = 0
+                window.isHidden = true
+                CATransaction.flush()
+            }
+            return
+        }
+        guard let window = window ?? make() else { return }
+        label.text = pill.line
+        switch pill.state {
+        case .working:
+            icon.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimating()
+        case .done, .error:
+            spinner.stopAnimating()
+            spinner.isHidden = true
+            icon.isHidden = false
+            icon.image = UIImage(systemName: pill.state == .done ? "checkmark.circle.fill" : "xmark.circle.fill")
+        }
+        place(window)
+        if window.isHidden {
+            window.alpha = 0
+            window.isHidden = false
+            UIView.animate(withDuration: 0.2) { window.alpha = 1 }
+        }
+        let shown = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(pill.ttlMs)) {
+            guard shown == generation, let window = LiveswapPillView.window, !window.isHidden else { return }
+            UIView.animate(withDuration: 0.25, animations: { window.alpha = 0 }) { _ in
+                if shown == generation { window.isHidden = true }
+            }
+        }
+    }
+
+    private static func scene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+
+    private static func make() -> Window? {
+        guard let scene = scene() else { return nil }
+        let window = Window(windowScene: scene)
+        window.windowLevel = .statusBar
+        window.isUserInteractionEnabled = false
+        window.accessibilityElementsHidden = true
+        window.backgroundColor = purple
+        window.layer.cornerCurve = .continuous
+        window.clipsToBounds = true
+
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        spinner.color = .white
+        icon.tintColor = .white
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let row = UIStackView(arrangedSubviews: [spinner, icon, label])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        window.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: window.leadingAnchor, constant: 14),
+            row.trailingAnchor.constraint(equalTo: window.trailingAnchor, constant: -16),
+            row.centerYAnchor.constraint(equalTo: window.centerYAnchor),
+        ])
+        window.isHidden = true
+        LiveswapPillView.window = window
+        return window
+    }
+
+    /// Sizes the window to the pill and puts it centred just under the status bar or the island.
+    private static func place(_ window: Window) {
+        guard let scene = window.windowScene else { return }
+        let bounds = scene.coordinateSpace.bounds
+        let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
+        let height: CGFloat = 36
+        let content = label.intrinsicContentSize.width + 8 + 20 + 14 + 16
+        let width = min(ceil(content), bounds.width - 32)
+        window.frame = CGRect(x: (bounds.width - width) / 2, y: top + 6, width: width, height: height)
+        window.layer.cornerRadius = height / 2
+        window.layoutIfNeeded()
+    }
 }

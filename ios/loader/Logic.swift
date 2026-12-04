@@ -181,3 +181,42 @@ enum LiveswapFolder {
         return data
     }
 }
+
+/// The pill liveswap shows over the app while an agent edits it. A loader asks for it with `pill=`
+/// on /next, and every reply then carries `pill` (an object, or null for none) and `pillSeq`.
+struct LiveswapPill: Sendable, Equatable {
+    enum State: String, Sendable { case working, done, error }
+
+    let state: State
+    let text: String
+    /// What the done or error pill says under its check or cross: "on screen in 0.4 s", "buildFailed".
+    let detail: String?
+    /// How long the pill may stay up. Past it, the pill goes even if no reply clears it.
+    let ttlMs: Int
+
+    /// How long a done pill stays before it goes on its own.
+    static let doneMs = 1500
+
+    /// Reads a /next reply. nil: the reply says nothing about the pill (a liveswap from before it).
+    /// Otherwise the pill's seq, to send back as `pill=`, and the pill to show, nil for none.
+    static func read(_ reply: [String: Any]) -> (seq: Int, pill: LiveswapPill?)? {
+        guard let seq = reply["pillSeq"] as? Int else { return nil }
+        guard let p = reply["pill"] as? [String: Any],
+              let state = (p["state"] as? String).flatMap(State.init(rawValue:)),
+              let text = p["text"] as? String, !text.isEmpty,
+              let ttl = p["ttlMs"] as? Int, ttl > 0 else { return (seq, nil) }
+        let detail = (p["detail"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (seq, LiveswapPill(state: state, text: text, detail: detail,
+                                  ttlMs: state == .done ? min(ttl, doneMs) : ttl))
+    }
+
+    /// The line the pill shows: a done pill's detail ("on screen in 0.4 s") beside its check, an
+    /// error's text and code beside its cross, else the text.
+    var line: String {
+        switch state {
+        case .working: return text
+        case .done: return detail ?? text
+        case .error: return detail.map { "\(text) · \($0)" } ?? text
+        }
+    }
+}

@@ -64,6 +64,11 @@ func answer(_ c: [String: Any]) -> Any {
         return String(decoding: LiveswapFolder.line(c["fields"] as! [String: Any])!, as: UTF8.self)
     case "reports":
         return LiveswapFolder.reports(launch: c["launch"] as? String)
+    case "pill":
+        // reply: a /next reply; answers [seq, state, line, ttlMs], [seq] for no pill, or null.
+        guard let r = LiveswapPill.read(c["reply"] as! [String: Any]) else { return NSNull() }
+        guard let p = r.pill else { return [r.seq] }
+        return [r.seq, p.state.rawValue, p.line, p.ttlMs] as [Any]
     case "launchID":
         return LiveswapLaunchID.pick(env: c["env"] as? String, defaults: c["defaults"] as? String) ?? NSNull()
     case "descendant":
@@ -301,8 +306,33 @@ class LogicTest(unittest.TestCase):
         self.assertEqual(self.ask(dict(op="reports", launch="../x"))[0], "reports.jsonl")
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def pill(self, reply):
+        return self.ask(dict(op="pill", reply=reply))[0]
+
+    def test_pill_working(self):
+        self.assertEqual(self.pill({"pillSeq": 7, "pill": {"state": "working", "text": "Claude is making changes…", "ttlMs": 90000}}),
+                         [7, "working", "Claude is making changes…", 90000])
+
+    def test_pill_done_shows_its_detail_and_goes_soon(self):
+        self.assertEqual(self.pill({"pillSeq": 8, "pill": {"state": "done", "text": "Changes applied", "detail": "on screen in 0.4 s", "ttlMs": 4000}}),
+                         [8, "done", "on screen in 0.4 s", 1500])
+        self.assertEqual(self.pill({"pillSeq": 8, "pill": {"state": "done", "text": "Changes applied", "detail": "", "ttlMs": 4000}}),
+                         [8, "done", "Changes applied", 1500])
+
+    def test_pill_error_names_the_code(self):
+        self.assertEqual(self.pill({"pillSeq": 9, "pill": {"state": "error", "text": "Changes not applied", "detail": "buildFailed", "ttlMs": 4000}}),
+                         [9, "error", "Changes not applied · buildFailed", 4000])
+
+    def test_pill_cleared(self):
+        # A patch notice carries pill null with its seq and name.
+        self.assertEqual(self.pill({"pillSeq": 10, "pill": None, "seq": 4, "name": "Live_4.dylib"}), [10])
+        # A pill this loader cannot read clears rather than shows something half made.
+        for bad in ({"state": "sleeping", "text": "x", "ttlMs": 1}, {"state": "working", "text": "", "ttlMs": 1},
+                    {"state": "working", "text": "x", "ttlMs": 0}, {"state": "working", "text": "x"}):
+            self.assertEqual(self.pill({"pillSeq": 11, "pill": bad}), [11], bad)
+
+    def test_pill_absent_from_an_older_liveswap(self):
+        self.assertIsNone(self.pill({"seq": 4, "name": "Live_4.dylib"}))
 
     def launch_id(self, env, defaults):
         return self.ask(dict(op="launchID", env=env, defaults=defaults))[0]
@@ -318,3 +348,7 @@ if __name__ == "__main__":
     def test_launch_id_unset(self):
         self.assertIsNone(self.launch_id(None, None))
         self.assertIsNone(self.launch_id("", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

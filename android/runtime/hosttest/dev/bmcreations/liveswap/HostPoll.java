@@ -7,7 +7,8 @@ import java.nio.charset.StandardCharsets;
  *   HostPoll <base> <requests> <retryMs> [<target>]
  * Polls until it has sent <requests> GETs to /next, prints "APPLY <seq> <notice>" for each
  * notice it is handed and POSTs a patch report for it to /report, as Liveswap.apply does, with
- * the target when one is given, as Liveswap.report does.
+ * the target when one is given, as Liveswap.report does. With LIVESWAP_HOSTPOLL_PILL=1 it asks
+ * for the edit pill and prints "PILL <state> <ttlMs> <line>", or "PILL none", for each it is handed.
  */
 public final class HostPoll {
     public static void main(String[] args) throws Exception {
@@ -37,6 +38,14 @@ public final class HostPoll {
                 System.out.println("W " + msg);
             }
         });
+        if ("1".equals(System.getenv("LIVESWAP_HOSTPOLL_PILL"))) {
+            p.pill = new Pill.Shower() {
+                @Override
+                public void show(Pill pill) {
+                    System.out.println(pill == null ? "PILL none" : "PILL " + pill.state + " " + pill.ttlMs + " " + pill.line());
+                }
+            };
+        }
         p.retryMs = Long.parseLong(args[2]);
         p.poll(Long.parseLong(args[1]));
         System.out.println("DONE seq=" + p.seq);

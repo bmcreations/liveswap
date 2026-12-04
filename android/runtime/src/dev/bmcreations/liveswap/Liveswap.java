@@ -145,6 +145,7 @@ public final class Liveswap {
                 Log.w(TAG, msg);
             }
         });
+        p.pill = new PillView();
         try {
             p.poll(0); // reads /seq, so the attach report can carry it
             JSONObject attach = new JSONObject();

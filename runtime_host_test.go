@@ -43,7 +43,7 @@ func buildHostPoll(t *testing.T) (java, classes string) {
 	src := filepath.Join("android", "runtime", "src", "dev", "bmcreations", "liveswap")
 	classes = t.TempDir()
 	cmd := exec.Command(javac, "-d", classes,
-		filepath.Join(src, "Http.java"), filepath.Join(src, "Poller.java"),
+		filepath.Join(src, "Http.java"), filepath.Join(src, "Poller.java"), filepath.Join(src, "Pill.java"),
 		filepath.Join("android", "runtime", "hosttest", "dev", "bmcreations", "liveswap", "HostPoll.java"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("javac: %v\n%s", err, out)
@@ -56,14 +56,56 @@ func buildHostPoll(t *testing.T) (java, classes string) {
 // once it exits.
 func startHostPoll(t *testing.T, java, classes, base string, requests int, target string) (wait func() string) {
 	t.Helper()
+	return startHostPollWith(t, java, classes, base, requests, target, nil, &lockedBuf{})
+}
+
+// lockedBuf is HostPoll's output, which a test may read while HostPoll runs.
+type lockedBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// waitLine waits for the n-th output line (counting from 1) that starts with prefix.
+func (b *lockedBuf) waitLine(t *testing.T, prefix string, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		seen := 0
+		for _, l := range strings.Split(b.String(), "\n") {
+			if strings.HasPrefix(l, prefix) {
+				seen++
+			}
+		}
+		if seen >= n {
+			return
+		}
+	}
+	t.Fatalf("no line %d starting %q in:\n%s", n, prefix, b.String())
+}
+
+func startHostPollWith(t *testing.T, java, classes, base string, requests int, target string, env []string, out *lockedBuf) (wait func() string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	var out bytes.Buffer
 	args := []string{"-cp", classes, "dev.bmcreations.liveswap.HostPoll", base, fmt.Sprint(requests), "10"}
 	if target != "" {
 		args = append(args, target)
 	}
 	cmd := exec.CommandContext(ctx, java, args...)
-	cmd.Stdout, cmd.Stderr = &out, &out
+	cmd.Stdout, cmd.Stderr = out, out
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	if err := cmd.Start(); err != nil {
 		cancel()
 		t.Fatal(err)
@@ -351,5 +393,47 @@ func TestRuntimeBuilds(t *testing.T) {
 		if !bytes.Contains(dex, []byte(s)) {
 			t.Errorf("the dex has no %q", s)
 		}
+	}
+}
+
+// The runtime asks for the edit pill and is handed each one, and a patch's pill null reaches it
+// before the patch does, so the pill is off the screen when the patch lands.
+func TestRuntimeShowsThePill(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	g, ftx := newTxRig(t, "true")
+	out := &lockedBuf{}
+	wait := startHostPollWith(t, java, classes, g.ts.URL, 6, "avd:x", []string{"LIVESWAP_HOSTPOLL_PILL=1"}, out)
+	out.waitLine(t, "PILL none", 1)
+
+	ftx.post("claude", "s1", "")
+	out.waitLine(t, "PILL working 9", 1) // ttlMs of a 90 s lease, less what has passed
+
+	// /apply holds the pill from publish until settle.
+	g.s.holdPill(true)
+	seq := g.s.nextSeq()
+	g.s.publish(map[string]any{"seq": float64(seq), "classes": []any{map[string]any{"name": "A", "file": "a.dex"}}})
+	out.waitLine(t, "APPLY", 1)
+	g.s.holdPill(false)
+	out.waitLine(t, "PILL working", 2)
+
+	ftx.del("claude", "s1", "done", "on screen in 0.4 s")
+	out.waitLine(t, "PILL done 1500 on screen in 0.4 s", 1)
+	out.waitLine(t, "PILL none", 3) // dropped 5 s after the close (300 ms in the fake)
+	got := wait()
+
+	var last string
+	for _, l := range strings.Split(got, "\n") {
+		if strings.HasPrefix(l, "APPLY") {
+			if last != "PILL none" {
+				t.Fatalf("the patch reached the app after %q, not after the pill was hidden", last)
+			}
+			break
+		}
+		if strings.HasPrefix(l, "PILL") {
+			last = l
+		}
+	}
+	if !strings.Contains(got, "Claude is making changes…") {
+		t.Errorf("working pill text lost on the way: %s", got)
 	}
 }
