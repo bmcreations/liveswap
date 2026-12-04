@@ -56,6 +56,7 @@ Every error has `code` and `error`; `error` says what to fix.
 | `noLaunch` | Launch the app through loupe once, then apply again |
 | `appNotPolling` | The app isn't running liveswap's loader or agent. Relaunch it through loupe without `-with none` |
 | `busy` | Another apply is running. Wait for it |
+| `needsUpload` | Revyl iOS: the app needs a new build uploaded and installed, which liveswap can't do. Tell the user what `error` says |
 | `needsRebuild` | The app rejected the patch. Rebuild and reinstall it, then apply again |
 | `launchFailed` with `claimedBy` | You didn't send `X-Loupe-Agent`/`X-Loupe-Session`, or someone else holds the device |
 | `rebuildFailed`, `bootstrapFailed`, `thunkFailed` | The full build failed; `output` has the log. The app is unchanged |
