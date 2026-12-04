@@ -76,7 +76,8 @@
 - On a physical iPhone, an app that was killed still reads as polling, because its reports file
   outlives it. An apply then waits for a report and ends in 504 `noReport`.
 
-- On a Revyl simulator the app links the loader, so a launch that also inserts one would load two
-  copies. The loader's guard against that hasn't run with two copies loaded.
+- The Revyl build links the loader, so launching it through loupe on a local simulator, where loupe
+  also inserts one, would load two copies. The loader's guard against that hasn't run with two
+  copies loaded.
 
 The UIKit refresh has its own limits, at the end of [Refreshing UIKit screens](notes/uikit-refresh.md).
