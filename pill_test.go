@@ -306,9 +306,9 @@ func TestPillWatcherFollowsLoupe(t *testing.T) {
 		t.Fatalf("replaced pill %v", p)
 	}
 
-	ftx.del("claude", "s2", "done", "on screen in 0.4 s")
+	ftx.del("claude", "s2", "done", "0.4 s")
 	p, have = pillUntil(t, g, have, "done", func(p map[string]any) bool { return p != nil && p["state"] == "done" })
-	if p["detail"] != "on screen in 0.4 s" || p["ttlMs"].(float64) <= 0 {
+	if p["text"] != "Updated in 0.4 s" || p["detail"] != nil || p["ttlMs"].(float64) <= 0 {
 		t.Fatalf("done pill %v", p)
 	}
 	pillUntil(t, g, have, "gone", func(p map[string]any) bool { return p == nil })
@@ -442,7 +442,7 @@ func TestBeginThenApply(t *testing.T) {
 		t.Fatalf("beforeShot %v", out["beforeShot"])
 	}
 	cur, calls := ftx.state()
-	if cur == nil || cur.ID != "tx1" || cur.State != "done" || !strings.HasPrefix(cur.Detail, "on screen in ") {
+	if cur == nil || cur.ID != "tx1" || cur.State != "done" || !strings.HasSuffix(cur.Detail, " s") {
 		t.Fatalf("transaction after apply %+v (calls %v)", cur, calls)
 	}
 	mu.Lock()
@@ -553,22 +553,55 @@ func TestPillTargetNotListed(t *testing.T) {
 	}
 }
 
-// The done pill's detail stays readable for a patch faster than a tenth of a second.
+// The done pill's detail is tenths of a second, and a patch faster than that still reads as 0.1 s.
 func TestDoneDetail(t *testing.T) {
 	cases := []struct {
 		resp map[string]any
 		want string
 	}{
-		{map[string]any{"timings": map[string]any{"shownMs": 49.0}}, "on screen in 49 ms"},
-		{map[string]any{"timings": map[string]any{"shownMs": 999.6}}, "on screen in 1.0 s"},
-		{map[string]any{"timings": map[string]any{"shownMs": 1440.0}}, "on screen in 1.4 s"},
-		{map[string]any{"applyMs": int64(210)}, "on screen in 210 ms"},
-		{map[string]any{"fallback": "rebuild"}, "rebuilt in 3 s"},
+		{map[string]any{"timings": map[string]any{"shownMs": 49.0}}, "0.1 s"},
+		{map[string]any{"timings": map[string]any{"shownMs": 310.0}}, "0.3 s"},
+		{map[string]any{"timings": map[string]any{"shownMs": 1440.0}}, "1.4 s"},
+		{map[string]any{"applyMs": int64(210)}, "0.2 s"},
+		{map[string]any{"fallback": "rebuild"}, "3.0 s"},
 		{map[string]any{}, ""},
 	}
 	for _, c := range cases {
 		if got := doneDetail(c.resp, 3*time.Second); got != c.want {
 			t.Errorf("doneDetail(%v) = %q, want %q", c.resp, got, c.want)
 		}
+	}
+}
+
+// The pill's copy: "Updated in <detail>" when done, "Edit failed" with a short code when not.
+func TestPillCopy(t *testing.T) {
+	cases := []struct {
+		state, detail string
+		want          map[string]any
+	}{
+		{"done", "0.3 s", map[string]any{"text": "Updated in 0.3 s"}},
+		{"done", "", map[string]any{"text": "Updated"}},
+		{"error", "buildFailed", map[string]any{"text": "Edit failed", "detail": "buildFailed"}},
+		{"error", "", map[string]any{"text": "Edit failed"}},
+		{"error", "error: cannot find 'Foo' in scope", map[string]any{"text": "Edit failed"}},
+	}
+	for _, c := range cases {
+		p := pillFor(&transaction{ID: "tx", State: c.state, Detail: c.detail}, 0)
+		if p["text"] != c.want["text"] || p["detail"] != c.want["detail"] {
+			t.Errorf("pillFor(%s, %q) = %v, want %v", c.state, c.detail, p, c.want)
+		}
+	}
+}
+
+// The working pill's accent is the agent's cursor colour in loupe's viewer (web/cursor.js).
+func TestAgentAccent(t *testing.T) {
+	for agent, want := range map[string]string{"claude": "#EC4899", "codex": "#3B82F6", "gemini": "#8B5CF6", "": "#FFB020"} {
+		if got := agentAccent(agent); got != want {
+			t.Errorf("agentAccent(%q) = %s, want %s", agent, got, want)
+		}
+	}
+	p := pillFor(&transaction{ID: "tx", State: "open", Agent: "claude", ExpiresAt: 10}, 0)
+	if p["accent"] != "#EC4899" {
+		t.Errorf("working pill %v", p)
 	}
 }

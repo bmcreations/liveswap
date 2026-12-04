@@ -45,9 +45,12 @@ const (
 	// txRefresh is how often a running /apply renews its lease, well inside loupe's 90 s default.
 	txRefresh = 30 * time.Second
 	// donePillMs and errorPillMs bound how long a closed transaction's pill stays up. The loader
-	// takes a done pill down after about 1.5 s on its own.
+	// takes a done pill down after about 1.5 s on its own, and an error after 3 s.
 	donePillMs  = 4000
 	errorPillMs = 4000
+	// errorDetailMax is the longest detail an error pill shows after "Edit failed"; a longer one
+	// (a compiler message, say) is left to the /apply answer.
+	errorDetailMax = 24
 )
 
 // errTxOff is what the transaction calls return once loupe has answered 404 on the route.
@@ -211,13 +214,36 @@ func pillFor(t *transaction, now int64) map[string]any {
 		if ttl <= 0 {
 			return nil
 		}
-		return map[string]any{"id": t.ID, "state": "working", "text": workingText(t), "expiresAt": t.ExpiresAt}
+		return map[string]any{"id": t.ID, "state": "working", "text": workingText(t), "expiresAt": t.ExpiresAt, "accent": agentAccent(t.Agent)}
 	case "done":
-		return map[string]any{"id": t.ID, "state": "done", "text": "Changes applied", "detail": t.Detail, "ttlMs": donePillMs}
+		text := "Updated"
+		if t.Detail != "" {
+			text = "Updated in " + t.Detail
+		}
+		return map[string]any{"id": t.ID, "state": "done", "text": text, "ttlMs": donePillMs}
 	case "error":
-		return map[string]any{"id": t.ID, "state": "error", "text": "Changes not applied", "detail": t.Detail, "ttlMs": errorPillMs}
+		p := map[string]any{"id": t.ID, "state": "error", "text": "Edit failed", "ttlMs": errorPillMs}
+		if d := t.Detail; d != "" && utf8.RuneCountInString(d) <= errorDetailMax {
+			p["detail"] = d
+		}
+		return p
 	}
 	return nil // expired, cancelled
+}
+
+// cursorPalette is loupe's agent cursor colours, in web/cursor.js's PALETTE order. The working
+// pill's outline takes the agent's colour from it, so the pill on the device matches the cursor
+// in loupe's viewer. A change there needs the same change here.
+var cursorPalette = [...]string{"#FFB020", "#8B5CF6", "#EC4899", "#3B82F6"}
+
+// agentAccent is the cursor colour loupe's viewer gives agent: web/cursor.js agentColor, a hash
+// of the name's code points.
+func agentAccent(agent string) string {
+	var h uint32
+	for _, r := range agent {
+		h = h*31 + uint32(r)
+	}
+	return cursorPalette[h%uint32(len(cursorPalette))]
 }
 
 // workingText is the open pill's line: the transaction's text, or "<Agent> is making changes…".
@@ -513,26 +539,23 @@ func (tx *applyTx) close(outcome, detail string) {
 // redrawn, which applyMs (publish to report) covers. A rebuild says how long the whole apply took.
 func doneDetail(resp map[string]any, elapsed time.Duration) string {
 	if resp["fallback"] != nil {
-		return fmt.Sprintf("rebuilt in %.0f s", elapsed.Seconds())
+		return seconds(elapsed.Seconds() * 1000)
 	}
 	if t, ok := resp["timings"].(map[string]any); ok {
 		if ms, ok := t["shownMs"].(float64); ok {
-			return onScreen(ms)
+			return seconds(ms)
 		}
 	}
 	if ms, ok := resp["applyMs"].(int64); ok {
-		return onScreen(float64(ms))
+		return seconds(float64(ms))
 	}
 	return ""
 }
 
-// onScreen says how long a change took to reach the screen: in milliseconds under a second, where
-// tenths of a second would round a 49 ms patch to "0.0 s", else in seconds.
-func onScreen(ms float64) string {
-	if ms < 999.5 {
-		return fmt.Sprintf("on screen in %.0f ms", ms)
-	}
-	return fmt.Sprintf("on screen in %.1f s", ms/1000)
+// seconds writes a duration the way the done pill reads it, "Updated in 0.3 s": tenths of a
+// second, and never "0.0 s", since a 49 ms patch did take time.
+func seconds(ms float64) string {
+	return fmt.Sprintf("%.1f s", max(ms/1000, 0.1))
 }
 
 // rebuildText is the pill's line while the fallback rebuilds and relaunches the app.

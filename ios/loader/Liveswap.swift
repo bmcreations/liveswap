@@ -944,50 +944,72 @@ func liveswapBundleUUIDs() -> [String] {
     return out
 }
 
-/// Draws `LiveswapPill` over the app: "Claude is making changes…" with a spinner while an agent
-/// edits, a check and how fast the change reached the screen when it lands, a cross when it fails.
+/// Draws `LiveswapPill` over the app: "Claude is making changes…" beside a ring spinner while an
+/// agent edits, a green check and "Updated in 0.3 s" when the change lands, a red "!" and "Edit
+/// failed" when it doesn't.
 ///
-/// The pill has its own window above the app's. The window never becomes key, answers no touches
-/// (`hitTest` is nil, so a tap on the pill reaches the app under it), and hides itself from
-/// accessibility, so loupe's UI tree and VoiceOver see the app alone. It has no root view controller,
-/// so the app keeps the status bar. `Liveswap.refresh` leaves it out of the windows it redraws.
+/// The pill has its own window above the app's: a clear band across the top with the capsule
+/// centred in it. The window never becomes key, answers no touches (`hitTest` is nil, so a tap on
+/// the pill reaches the app under it), and hides itself from accessibility, so loupe's UI tree and
+/// VoiceOver see the app alone. It has no root view controller, so the app keeps the status bar.
+/// `Liveswap.refresh` leaves it out of the windows it redraws.
 @MainActor enum LiveswapPillView {
     final class Window: UIWindow {
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
         override var canBecomeKey: Bool { false }
     }
 
-    private static var window: Window?
-    private static let label = UILabel()
-    private static let spinner = UIActivityIndicatorView(style: .medium)
-    private static let icon = UIImageView()
-    /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
-    private static var generation = 0
-
-    /// The pill's look, all in one place so a later design replaces it in one edit. This one is a
-    /// placeholder: a neutral dark pill, white text, the system's green for the check.
+    /// The pill's look, all in one place so a later design replaces it in one edit: the Lens design,
+    /// the same dark capsule over light and dark apps.
     enum Look {
-        static let background = UIColor(white: 0.11, alpha: 0.94)
-        static let text = UIColor.white
-        static let success = UIColor.systemGreen
-        static let failure = UIColor.white
-        static let font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        static let iconPoints: CGFloat = 15
-        static let height: CGFloat = 36
-        static let radius: CGFloat = 18
-        static let leading: CGFloat = 14
-        static let trailing: CGFloat = 16
-        /// Between the spinner or icon and the text.
+        static let fill = UIColor(rgb: 0x24231F)
+        /// The capsule's outline: the agent's cursor colour while working (this when liveswap sends
+        /// none), then the status colour.
+        static let strokeWorking = UIColor(rgb: 0x33312B)
+        static let strokeDone = UIColor(rgb: 0x30D158)
+        static let strokeError = UIColor(rgb: 0xFF453A)
+        static let strokePixels: CGFloat = 1
+        static let text = UIColor(rgb: 0xF2F0EB)
+        static let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        static let shadowColor = UIColor.black
+        static let shadowOpacity: Float = 0.25
+        static let shadowY: CGFloat = 1
+        static let shadowBlur: CGFloat = 3
+        static let ringTrack = UIColor(rgb: 0x33312B)
+        static let ringArc = UIColor(rgb: 0x0A84FF)
+        /// How much of the ring the arc covers.
+        static let ringArcFraction: CGFloat = 0.28
+        static let ringWidth: CGFloat = 2
+        static let ringTurn: CFTimeInterval = 0.8
+        static let success = UIColor(rgb: 0x30D158)
+        static let failure = UIColor(rgb: 0xFF453A)
+        /// The check's and the "!"'s stroke.
+        static let mark = UIColor.white
+        static let markWidth: CGFloat = 2
+        static let icon: CGFloat = 16
+        static let padX: CGFloat = 14
+        static let padY: CGFloat = 8
+        /// Between the icon and the text.
         static let gap: CGFloat = 8
-        /// The spinner's or the icon's width.
-        static let iconWidth: CGFloat = 20
         /// Below the status bar or the island.
         static let top: CGFloat = 6
+        /// The pill never comes closer than this to the screen's sides.
+        static let margin: CGFloat = 16
         static let fadeIn: TimeInterval = 0.2
         static let fadeOut: TimeInterval = 0.25
-        /// How long a done pill stays before it goes on its own, however long liveswap allows.
+        /// How long a done or an error pill stays before it goes on its own, however long liveswap allows.
         static let doneMs = 1500
+        static let failedMs = 3000
     }
+
+    private static var window: Window?
+    private static let capsule = UIView()
+    private static let clip = UIView()
+    private static let label = UILabel()
+    private static let ring = Ring()
+    private static let badge = Badge()
+    /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
+    private static var generation = 0
 
     /// Shows `pill`, or hides the pill when it is nil. A nil comes with a patch notice: the pill
     /// goes at once, with no fade, and the frame without it is committed before this returns, so
@@ -1005,18 +1027,12 @@ func liveswapBundleUUIDs() -> [String] {
         }
         guard let window = window ?? make() else { return }
         label.text = pill.line
-        switch pill.state {
-        case .working:
-            icon.isHidden = true
-            spinner.isHidden = false
-            spinner.startAnimating()
-        case .done, .error:
-            spinner.stopAnimating()
-            spinner.isHidden = true
-            icon.isHidden = false
-            icon.image = UIImage(systemName: pill.state == .done ? "checkmark.circle.fill" : "xmark.circle.fill")
-            icon.tintColor = pill.state == .done ? Look.success : Look.failure
-        }
+        capsule.layer.borderColor = (pill.state == .working ? pill.accent.map { UIColor(rgb: $0) } ?? Look.strokeWorking
+                                     : pill.state == .done ? Look.strokeDone : Look.strokeError).cgColor
+        ring.isHidden = pill.state != .working
+        if pill.state == .working { ring.spin() } else { ring.stop() }
+        badge.isHidden = pill.state == .working
+        if pill.state != .working { badge.set(pill.state == .done ? .check : .bang) }
         place(window)
         if window.isHidden {
             window.alpha = 0
@@ -1024,7 +1040,11 @@ func liveswapBundleUUIDs() -> [String] {
             UIView.animate(withDuration: Look.fadeIn) { window.alpha = 1 }
         }
         let shown = generation
-        let ttl = pill.state == .done ? min(pill.ttlMs, Look.doneMs) : pill.ttlMs
+        let ttl = switch pill.state {
+        case .working: pill.ttlMs
+        case .done: min(pill.ttlMs, Look.doneMs)
+        case .error: min(pill.ttlMs, Look.failedMs)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ttl)) {
             guard shown == generation, let window = LiveswapPillView.window, !window.isHidden else { return }
             UIView.animate(withDuration: Look.fadeOut, animations: { window.alpha = 0 }) { _ in
@@ -1044,40 +1064,147 @@ func liveswapBundleUUIDs() -> [String] {
         window.windowLevel = .statusBar
         window.isUserInteractionEnabled = false
         window.accessibilityElementsHidden = true
-        window.backgroundColor = Look.background
-        window.layer.cornerCurve = .continuous
-        window.clipsToBounds = true
+        window.backgroundColor = .clear
 
+        capsule.backgroundColor = Look.fill
+        capsule.layer.borderWidth = Look.strokePixels / scene.traitCollection.displayScale
+        capsule.layer.shadowColor = Look.shadowColor.cgColor
+        capsule.layer.shadowOpacity = Look.shadowOpacity
+        capsule.layer.shadowOffset = CGSize(width: 0, height: Look.shadowY)
+        capsule.layer.shadowRadius = Look.shadowBlur / 2
+        // The capsule's content is clipped to it, so text never spills past the edge; the capsule
+        // itself isn't, or the clip would cut its shadow off.
+        clip.clipsToBounds = true
         label.font = Look.font
         label.textColor = Look.text
         label.lineBreakMode = .byTruncatingTail
-        spinner.color = Look.text
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: Look.iconPoints, weight: .semibold)
-        let row = UIStackView(arrangedSubviews: [spinner, icon, label])
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = Look.gap
-        row.translatesAutoresizingMaskIntoConstraints = false
-        window.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: window.leadingAnchor, constant: Look.leading),
-            row.trailingAnchor.constraint(equalTo: window.trailingAnchor, constant: -Look.trailing),
-            row.centerYAnchor.constraint(equalTo: window.centerYAnchor),
-        ])
+        window.addSubview(capsule)
+        capsule.addSubview(clip)
+        for v in [ring, badge, label] as [UIView] { clip.addSubview(v) }
         window.isHidden = true
         LiveswapPillView.window = window
         return window
     }
 
-    /// Sizes the window to the pill and puts it centred just under the status bar or the island.
+    /// The capsule's height: the text's line or the icon, whichever is taller, and the padding.
+    static var height: CGFloat { ceil(max(Look.font.lineHeight, Look.icon)) + 2 * Look.padY }
+
+    /// Sizes the capsule to its text and puts it centred just under the status bar or the island.
     private static func place(_ window: Window) {
         guard let scene = window.windowScene else { return }
         let bounds = scene.coordinateSpace.bounds
         let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
-        let content = label.intrinsicContentSize.width + Look.gap + Look.iconWidth + Look.leading + Look.trailing
-        let width = min(ceil(content), bounds.width - 32)
-        window.frame = CGRect(x: (bounds.width - width) / 2, y: top + Look.top, width: width, height: Look.height)
-        window.layer.cornerRadius = Look.radius
-        window.layoutIfNeeded()
+        // A band across the top, with room around the capsule for its shadow.
+        window.frame = CGRect(x: 0, y: top + Look.top - 4, width: bounds.width, height: height + 12)
+        let width = min(ceil(2 * Look.padX + Look.icon + Look.gap + label.intrinsicContentSize.width),
+                        bounds.width - 2 * Look.margin)
+        capsule.frame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: 4, width: width, height: height)
+        layout()
+    }
+
+    /// Lays the capsule's content out for its current width.
+    private static func layout() {
+        let b = capsule.bounds
+        capsule.layer.cornerRadius = b.height / 2
+        capsule.layer.shadowPath = UIBezierPath(roundedRect: b, cornerRadius: b.height / 2).cgPath
+        clip.frame = b
+        clip.layer.cornerRadius = b.height / 2
+        let icon = CGRect(x: Look.padX, y: (b.height - Look.icon) / 2, width: Look.icon, height: Look.icon)
+        ring.frame = icon
+        badge.frame = icon
+        let x = icon.maxX + Look.gap
+        label.frame = CGRect(x: x, y: 0, width: max(0, b.width - x - Look.padX), height: b.height)
+    }
+
+    /// The working pill's spinner: a track ring with a short arc going round it.
+    final class Ring: UIView {
+        private let track = CAShapeLayer()
+        private let arc = CAShapeLayer()
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            for (l, c) in [(track, Look.ringTrack), (arc, Look.ringArc)] {
+                l.fillColor = nil
+                l.strokeColor = c.cgColor
+                l.lineWidth = Look.ringWidth
+                l.lineCap = .round
+                layer.addSublayer(l)
+            }
+            arc.strokeEnd = Look.ringArcFraction
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let path = UIBezierPath(ovalIn: bounds.insetBy(dx: Look.ringWidth / 2, dy: Look.ringWidth / 2)).cgPath
+            for l in [track, arc] { l.frame = bounds; l.path = path }
+        }
+
+        func spin() {
+            guard arc.animation(forKey: "spin") == nil else { return }
+            let a = CABasicAnimation(keyPath: "transform.rotation.z")
+            a.fromValue = 0
+            a.toValue = 2 * CGFloat.pi
+            a.duration = Look.ringTurn
+            a.repeatCount = .infinity
+            arc.add(a, forKey: "spin")
+        }
+
+        func stop() { arc.removeAnimation(forKey: "spin") }
+    }
+
+    /// The done or error pill's icon: a filled circle with a white check or "!".
+    final class Badge: UIView {
+        enum Kind { case check, bang }
+        private let disc = CAShapeLayer()
+        let mark = CAShapeLayer()
+        private var kind = Kind.check
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            mark.fillColor = nil
+            mark.strokeColor = Look.mark.cgColor
+            mark.lineWidth = Look.markWidth
+            mark.lineCap = .round
+            mark.lineJoin = .round
+            layer.addSublayer(disc)
+            layer.addSublayer(mark)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        func set(_ kind: Kind) {
+            self.kind = kind
+            disc.fillColor = (kind == .check ? Look.success : Look.failure).cgColor
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            disc.frame = bounds
+            mark.frame = bounds
+            disc.path = UIBezierPath(ovalIn: bounds).cgPath
+            // Drawn on a 16-point grid, scaled to the icon.
+            let s = bounds.width / 16
+            let p = UIBezierPath()
+            switch kind {
+            case .check:
+                p.move(to: CGPoint(x: 4.6 * s, y: 8.3 * s))
+                p.addLine(to: CGPoint(x: 7 * s, y: 10.6 * s))
+                p.addLine(to: CGPoint(x: 11.4 * s, y: 5.6 * s))
+            case .bang:
+                p.move(to: CGPoint(x: 8 * s, y: 4.4 * s))
+                p.addLine(to: CGPoint(x: 8 * s, y: 8.8 * s))
+                p.move(to: CGPoint(x: 8 * s, y: 11.5 * s))
+                p.addLine(to: CGPoint(x: 8 * s, y: 11.6 * s))
+            }
+            mark.path = p.cgPath
+        }
+    }
+}
+
+private extension UIColor {
+    convenience init(rgb: UInt32) {
+        self.init(red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                  blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 }

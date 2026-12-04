@@ -27,12 +27,15 @@ final class Pill {
     final String detail;
     /** How long the pill may stay up; past it, the pill goes even if no reply clears it. */
     final long ttlMs;
+    /** The agent's cursor colour in loupe's viewer as 0xAARRGGBB, for the working outline; 0 if none. */
+    final int accent;
 
-    Pill(String state, String text, String detail, long ttlMs) {
+    Pill(String state, String text, String detail, long ttlMs, int accent) {
         this.state = state;
         this.text = text;
         this.detail = detail;
         this.ttlMs = ttlMs;
+        this.accent = accent;
     }
 
     /** The line the pill shows: a done pill's detail, an error's text and code, else the text. */
@@ -76,7 +79,19 @@ final class Pill {
         if (!(text instanceof String) || ((String) text).isEmpty()) return null;
         if (!(ttl instanceof Long) || (Long) ttl <= 0) return null;
         String d = detail instanceof String && !((String) detail).isEmpty() ? (String) detail : null;
-        return new Pill((String) state, (String) text, d, (Long) ttl);
+        return new Pill((String) state, (String) text, d, (Long) ttl, color(p.get("accent")));
+    }
+
+    /** "#RRGGBB" as an opaque 0xAARRGGBB, or 0 for anything else. */
+    static int color(Object o) {
+        if (!(o instanceof String)) return 0;
+        String s = (String) o;
+        if (s.length() != 7 || s.charAt(0) != '#') return 0;
+        try {
+            return 0xFF000000 | Integer.parseInt(s.substring(1), 16);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     /** JSON to Map, List, String, Long, Double, Boolean and null. */

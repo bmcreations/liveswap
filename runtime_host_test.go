@@ -416,8 +416,8 @@ func TestRuntimeShowsThePill(t *testing.T) {
 	g.s.holdPill(false)
 	out.waitLine(t, "PILL working", 2)
 
-	ftx.del("claude", "s1", "done", "on screen in 0.4 s")
-	out.waitLine(t, "PILL done 4000 on screen in 0.4 s", 1)
+	ftx.del("claude", "s1", "done", "0.4 s")
+	out.waitLine(t, "PILL done 4000 Updated in 0.4 s", 1)
 	out.waitLine(t, "PILL none", 3) // dropped 5 s after the close (300 ms in the fake)
 	got := wait()
 

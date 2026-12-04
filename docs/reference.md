@@ -452,10 +452,11 @@ transaction itself, so the pill shows for the build and the settle.
 ## The edit pill
 
 While an agent holds a loupe transaction on the app's target, the app draws a pill at the top of
-the screen: a spinner and "Claude is making changes…" (the name comes from `X-Loupe-Agent`). When
-the transaction closes, it turns into a check with how long the change took to reach the screen,
-such as "on screen in 49 ms" or "on screen in 1.4 s", and goes after about 1.5 s. A failed apply shows "Changes not
-applied" with the error `code` for 4 s.
+the screen: a ring spinner and "Claude is making changes…" (the name comes from `X-Loupe-Agent`),
+outlined in that agent's cursor colour in loupe's viewer. When the transaction closes, it turns into
+a green check and how long the change took to reach the screen, such as "Updated in 0.3 s" (never
+less than 0.1 s), and goes after about 1.5 s. A failed apply shows a red "!" and "Edit failed",
+with the error `code` when it is short, for 3 s.
 
 loupe owns the transaction (`POST`, `DELETE` and a long-polled `GET` on `/api/transactions`, from
 loupe's `feat/agent-transactions`). liveswap:
@@ -476,7 +477,9 @@ loupe doesn't list the target yet, and the watcher tries again.
 On the wire, the loader adds `pill=<the last pillSeq it got>` (0 at first) to its `/next` poll.
 Every answer to such a poll carries `pill` and `pillSeq`, either inside a notice or alone, without
 `seq`, when only the pill changed. `pill` is `null` for none, or
-`{"state","text","detail","ttlMs"}` with `state` one of `working`, `done` or `error`. A loader
+`{"state","text","detail","ttlMs","accent"}` with `state` one of `working`, `done` or `error`.
+`accent` is a working pill's `#RRGGBB` cursor colour, from the same hash of the agent's name as
+loupe's `web/cursor.js`. A loader
 removes a pill when its `ttlMs` runs out. A notice always comes with `pill: null`, and the loader
 takes the pill down, waiting for the frame to commit, before it applies the patch.
 
@@ -486,8 +489,8 @@ later. There it is marked not important for accessibility and not visible to the
 uiautomator's tree dumps ask for views that aren't important, but both skip one that isn't visible.
 A Revyl build links the same loader.
 
-Its look (colours, radius, padding, font, fades and the 1.5 s a done pill stays) is a placeholder
-for a later design, kept in one block in each loader: `LiveswapPillView.Look` in
+Its look is the Lens design: the same dark capsule over light and dark apps. Its colours, sizes,
+font and timings are kept in one block in each loader: `LiveswapPillView.Look` in
 `ios/loader/Liveswap.swift` and the constants at the top of `PillView.java`.
 
 ## Rebuild fallback

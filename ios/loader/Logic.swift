@@ -189,10 +189,13 @@ struct LiveswapPill: Sendable, Equatable {
 
     let state: State
     let text: String
-    /// What the done or error pill says under its check or cross: "on screen in 49 ms", "buildFailed".
+    /// What an error pill adds after its text: "buildFailed". liveswap puts a done pill's time in its
+    /// text ("Updated in 0.3 s"); one from before that sent it here.
     let detail: String?
     /// How long the pill may stay up. Past it, the pill goes even if no reply clears it.
     let ttlMs: Int
+    /// The agent's cursor colour in loupe's viewer as 0xRRGGBB, for the working outline.
+    var accent: UInt32? = nil
 
     /// Reads a /next reply. nil: the reply says nothing about the pill (a liveswap from before it).
     /// Otherwise the pill's seq, to send back as `pill=`, and the pill to show, nil for none.
@@ -203,11 +206,18 @@ struct LiveswapPill: Sendable, Equatable {
               let text = p["text"] as? String, !text.isEmpty,
               let ttl = p["ttlMs"] as? Int, ttl > 0 else { return (seq, nil) }
         let detail = (p["detail"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return (seq, LiveswapPill(state: state, text: text, detail: detail, ttlMs: ttl))
+        return (seq, LiveswapPill(state: state, text: text, detail: detail, ttlMs: ttl,
+                                  accent: (p["accent"] as? String).flatMap(rgb)))
     }
 
-    /// The line the pill shows: a done pill's detail ("on screen in 49 ms") beside its check, an
-    /// error's text and code beside its cross, else the text.
+    /// "#RRGGBB" as 0xRRGGBB, or nil for anything else.
+    static func rgb(_ s: String) -> UInt32? {
+        guard s.count == 7, s.first == "#" else { return nil }
+        return UInt32(s.dropFirst(), radix: 16)
+    }
+
+    /// The line the pill shows: an error's text and code ("Edit failed · buildFailed"), a done
+    /// pill's detail if it has one, else the text.
     var line: String {
         switch state {
         case .working: return text

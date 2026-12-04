@@ -43,8 +43,7 @@
 ## Not yet done
 
 - The edit pill has run on one iOS simulator and one Android emulator, against loupe's
-  `feat/agent-transactions` (`/api/transactions`); against an older loupe there is no pill. Its
-  look is a placeholder.
+  `feat/agent-transactions` (`/api/transactions`); against an older loupe there is no pill.
 - No pill on a physical iPhone (the run-folder loader) or on Android below API 29, where the
   runtime has no public way to find the activity's window.
 - On a Revyl simulator the pill hasn't been tried.
@@ -83,8 +82,8 @@
   compatibility libraries, hasn't been tried; if its patch fails to load, the auto-link retry
   should catch it. A missing weak symbol costs one extra build, and a strong one costs auto-link for
   the rest of the plan.
-- On iOS, `changed` is effectively gone: the simulator screenshot takes longer than a warm build,
-  so the before-shot is late on almost every apply.
+- On iOS, an `/apply` without `/begin` rarely gets `changed`: the simulator screenshot takes longer
+  than a warm build, so the before-shot is late on almost every apply. `/begin` takes it first.
 - On a physical iPhone, an app that was killed still reads as polling, because its reports file
   outlives it. An apply then waits for a report and ends in 504 `noReport`.
 
