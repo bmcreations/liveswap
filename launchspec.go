@@ -33,6 +33,9 @@ type launchSpecRequest struct {
 	UDID     string `json:"udid"`
 	Abi      string `json:"abi"`
 	Team     string `json:"team"` // the app's signing team, on a phone
+	// IOSVersion is the simulator runtime's iOS version on Revyl ("27.0"). liveswap builds nothing
+	// for a Revyl launch, so it only reads it.
+	IOSVersion string `json:"iosVersion"`
 }
 
 // launchBuilds compiles the loader and agent once per simulator or ABI and
@@ -74,7 +77,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if why := declines(req, s.cfg.IOSDevice); why != "" {
+	if why := declines(req, s.cfg.IOSDevice, s.tunnel != nil); why != "" {
 		// Nothing to load: loupe launches the app without liveswap. The launch record stays the
 		// last app liveswap did launch, so a fallback still relaunches that one.
 		w.Header().Set("X-Liveswap-Declined", why)
@@ -124,6 +127,18 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		l, _ := s.launchRecorded()
 		s.startReportPump(l, s.currentLaunch())
 		writeJSON(w, http.StatusOK, deviceLaunchAnswer(dylib, s.currentLaunch()))
+	case "revyl-ios":
+		// The app carries the loader already: its Debug build links it (ios/builder/baseline.sh with
+		// LIVESWAP_EMBED_LOADER=1), as a Revyl simulator takes no DYLD_INSERT_LIBRARIES. So nothing is built.
+		// loupe passes the args with `revyl device launch --launch-arg`, which puts them in the app's
+		// UserDefaults, and tunnels the port of the registered tunnelUrl, the one named here.
+		s.newLaunch()
+		s.recordLaunch(req)
+		s.warmIOS()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"args":   []string{"-LiveswapServer", s.tunnelURL(), "-LiveswapLaunch", s.currentLaunch()},
+			"tunnel": true,
+		})
 	case "android":
 		if !abiRe.MatchString(req.Abi) {
 			http.Error(w, "abi must be arm64-v8a or x86_64", http.StatusBadRequest)
@@ -163,7 +178,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			"reverse": sock,
 		})
 	default:
-		http.Error(w, "platform must be ios-simulator or android", http.StatusBadRequest)
+		http.Error(w, "platform must be ios-simulator, ios-device, revyl-ios or android", http.StatusBadRequest)
 	}
 }
 
@@ -171,13 +186,18 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 // launch by default and treats a 204 as "not for this app": Apple's own apps run no code
 // liveswap can build. A platform liveswap has no loader for is declined too, so a default launch
 // there goes ahead without liveswap instead of failing. A physical iPhone ("ios-device") is one
-// when device is off (-ios-device=false).
-func declines(req launchSpecRequest, device bool) string {
+// when device is off (-ios-device=false), and a Revyl simulator ("revyl-ios") when there is no
+// tunnel listener (-revyl=false).
+func declines(req launchSpecRequest, device, tunnel bool) string {
 	switch req.Platform {
 	case "ios-simulator", "android":
 	case "ios-device":
 		if !device {
 			return "liveswap was started with -ios-device=false, so it skips physical iPhones"
+		}
+	case "revyl-ios":
+		if !tunnel {
+			return "liveswap was started with -revyl=false, so it has no tunnel listener for Revyl simulators"
 		}
 	default:
 		return fmt.Sprintf("liveswap has no loader for platform %q", req.Platform)

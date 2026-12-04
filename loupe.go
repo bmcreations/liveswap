@@ -21,6 +21,7 @@ import (
 type loupeClient struct {
 	base, token string
 	secret      string // the proxy secret registration hands loupe; see register
+	tunnel      string // the tunnel listener's URL, registered as tunnelUrl; "" when it is off
 	hc          *http.Client
 	slow        *http.Client // install and launch, which take longer than a shot; bounded by their context
 }
@@ -177,6 +178,11 @@ func (c *loupeClient) registerCtx(ctx context.Context, listen, name string) erro
 	m := map[string]any{"name": name, "url": "http://" + listen, "label": name, "launch": true}
 	if c.secret != "" {
 		m["proxySecret"] = c.secret
+	}
+	if c.tunnel != "" {
+		// loupe tunnels this port to a Revyl simulator for a "revyl-ios" launch, never a port
+		// from the launch-spec answer. An older loupe ignores the field.
+		m["tunnelUrl"] = c.tunnel
 	}
 	body, _ := json.Marshal(m)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/extensions", bytes.NewReader(body))

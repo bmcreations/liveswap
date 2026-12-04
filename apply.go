@@ -284,12 +284,17 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// relaunches it, as the fallback does.
 	if proj != nil && proj.ios != nil {
 		if why := s.bootstrapReason(proj); why != "" {
+			l, _ := s.launchRecorded()
+			if l.Platform == "revyl-ios" {
+				reply(409, map[string]any{"ok": false, "code": "needsUpload", "fallback": "bootstrap", "reason": why,
+					"error": why + "; liveswap would have to build, install and relaunch it, and " + s.revylUploadMsg()})
+				return
+			}
 			if !fallback {
 				reply(409, map[string]any{"ok": false, "code": "needsBootstrap", "reason": why,
 					"error": why + ": liveswap must build, install and relaunch the app once before it can hot-swap; apply without fallback=0 to let it"})
 				return
 			}
-			l, _ := s.launchRecorded()
 			if err := writeBaselineArgs(proj, l.Team); err != nil {
 				reply(500, map[string]any{"ok": false, "code": "bootstrapFailed", "error": "writing the baseline build's arguments: " + err.Error()})
 				return

@@ -46,6 +46,8 @@ func main() {
 	flag.BoolVar(&c.Fallback, "rebuild-fallback", os.Getenv("LIVESWAP_REBUILD_FALLBACK") != "0", "when the builder refuses an edit a patch can't carry, build the whole app, install it and relaunch it through loupe (default on; LIVESWAP_REBUILD_FALLBACK=0 or /apply?fallback=0 turns it off)")
 	flag.DurationVar(&c.RebuildTimeout, "rebuild-timeout", 20*time.Minute, "timeout for the fallback's full build")
 	flag.BoolVar(&c.IOSDevice, "ios-device", os.Getenv("LIVESWAP_IOS_DEVICE") != "0", "load liveswap into launches on a physical iPhone, which reads patches from a folder in the app's container through loupe (false, or LIVESWAP_IOS_DEVICE=0, declines those launches)")
+	flag.BoolVar(&c.Revyl, "revyl", os.Getenv("LIVESWAP_REVYL") != "0", "open a second loopback listener for apps on Revyl cloud iOS simulators, which loupe tunnels to; it serves only /seq, /next, /report and /patches/ "+
+		"(false, or LIVESWAP_REVYL=0, opens none and declines revyl-ios launches)")
 	flag.DurationVar(&c.DevicePoll, "device-poll", 250*time.Millisecond, "how often to read a phone app's reports file while a report is due")
 	flag.DurationVar(&c.RelaunchTimeout, "relaunch-timeout", 2*time.Minute, "how long the fallback waits for the relaunched app's first report")
 	flag.Parse()
@@ -87,6 +89,9 @@ func main() {
 		mode = "build command: " + c.BuildCmd
 	}
 	log.Printf("liveswap: %s listening on %s, seq %d, loupe %s, data %s, %s, rebuild fallback %v", c.Name, c.Addr, s.currentSeq(), c.LoupeURL, c.DataDir, mode, c.Fallback)
+	if u := s.tunnelURL(); u != "" {
+		log.Printf("liveswap: Revyl tunnel listener on %s (/seq, /next, /report and /patches/ only)", u)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -114,9 +119,9 @@ func newProxySecret() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// serve registers with loupe, serves on ln until ctx is done, then shuts down: it stops renewing
-// the registration, removes it from loupe, kills running builds and what they left running for
-// the project, and closes the server. A loupe that is down at start is logged and retried; liveswap
+// serve registers with loupe, serves on ln (and on the tunnel listener, with -revyl) until ctx is
+// done, then shuts down: it stops renewing the registration, removes it from loupe, kills running
+// builds and what they left running for the project, and closes both listeners. A loupe that is down at start is logged and retried; liveswap
 // serves anyway, so an app already polling keeps working.
 func serve(ctx context.Context, s *Server, ln net.Listener, logf func(string, ...any)) error {
 	addr := ln.Addr().String()
@@ -134,6 +139,15 @@ func serve(ctx context.Context, s *Server, ln net.Listener, logf func(string, ..
 	srv := &http.Server{Handler: s.Handler()}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
+	var tsrv *http.Server
+	if s.tunnel != nil {
+		tsrv = &http.Server{Handler: s.TunnelHandler()}
+		go func() {
+			if err := tsrv.Serve(s.tunnel); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logf("liveswap: the Revyl tunnel listener stopped: %v", err)
+			}
+		}()
+	}
 
 	var err error
 	select {
@@ -148,8 +162,10 @@ func serve(ctx context.Context, s *Server, ln net.Listener, logf func(string, ..
 	s.close()
 	sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if srv.Shutdown(sctx) != nil {
-		srv.Close() // an app's /next long poll holds its connection open
+	for _, x := range []*http.Server{srv, tsrv} {
+		if x != nil && x.Shutdown(sctx) != nil {
+			x.Close() // an app's /next long poll holds its connection open
+		}
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil

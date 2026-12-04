@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,6 +44,9 @@ type Config struct {
 	// transport (device.go) instead of declining them. Off until an apply has worked on a phone.
 	IOSDevice  bool
 	DevicePoll time.Duration // how often to read a phone's reports file while waiting on one; 0 is 250ms
+	// Revyl opens the tunnel listener (TunnelHandler) on a loopback port picked at start, registers
+	// it with loupe as tunnelUrl, and answers "revyl-ios" launches with it. Off, those are declined.
+	Revyl bool
 }
 
 // Server speaks the liveswap protocol the debug apps poll, and runs /apply.
@@ -93,6 +98,8 @@ type Server struct {
 	iosCache map[string]*iosApp // project dir + bundle id -> the Xcode project and scheme that build it
 	thunkMu  sync.Mutex
 	thunk    string // liveswap-thunk's path, once built
+
+	tunnel net.Listener // the tunnel listener with -revyl; nil when off
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -141,7 +148,44 @@ func NewServer(cfg Config) (*Server, error) {
 	if l, ok := s.launchRecorded(); ok && l.Platform == "ios-device" && cfg.IOSDevice {
 		s.startReportPump(l, s.currentLaunch())
 	}
+	if cfg.Revyl {
+		// Loopback only: loupe's `revyl device tunnel` carries the port to the cloud simulator.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, fmt.Errorf("liveswap: opening the Revyl tunnel listener: %w", err)
+		}
+		s.tunnel = ln
+		s.loupe.tunnel = s.tunnelURL()
+	}
 	return s, nil
+}
+
+// tunnelURL is the tunnel listener's address as loupe and the app take it, or "" when it is off.
+func (s *Server) tunnelURL() string {
+	if s.tunnel == nil {
+		return ""
+	}
+	return "http://" + s.tunnel.Addr().String()
+}
+
+// TunnelHandler serves the tunnel listener: only the routes the app's loader calls, with the main
+// mux's handlers. loupe runs `revyl device tunnel` to it, so a cloud simulator's app polls it as
+// http://127.0.0.1:<port>. Everything else, wrong methods included, is a 404: nothing that builds,
+// publishes or shows screenshots is reachable through the tunnel.
+func (s *Server) TunnelHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /seq", s.handleSeq)
+	mux.HandleFunc("GET /next", s.handleNext)
+	mux.HandleFunc("POST /report", s.handleReport)
+	mux.Handle("GET /patches/", http.StripPrefix("/patches/", http.FileServer(http.Dir(s.patchesDir))))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A pattern matched on its path but not its method answers 405; the tunnel says 404.
+		if _, pattern := mux.Handler(r); pattern == "" {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) Handler() http.Handler {

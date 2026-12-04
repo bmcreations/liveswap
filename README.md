@@ -7,7 +7,9 @@ Java, Compose) without a relaunch, and answers with a screenshot and the UI tree
 You edit the app's source and call `POST /apply` with the project's directory. liveswap compiles
 what changed since the installed build, hands the patch to the app, waits for the screen to settle,
 and reads it back through loupe. The app carries no liveswap code, build setting or permission:
-loupe loads liveswap's loader (iOS) or agent (Android) into it at launch.
+loupe loads liveswap's loader (iOS) or agent (Android) into it at launch. The one exception is a
+Revyl cloud simulator, which can't load a library at launch, so the build liveswap makes for Revyl
+links the loader. Your project and the local simulator and iPhone builds stay untouched.
 
 ```mermaid
 flowchart LR

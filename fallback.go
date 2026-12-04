@@ -240,6 +240,10 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 	if l.Target != "" && target != l.Target {
 		return fail(409, "noLaunch", otherTargetMsg(l, target, s.name()), map[string]any{"launchedOn": l.Target})
 	}
+	if l.Platform == "revyl-ios" {
+		// Refused before the build: a full build would replace the baseline the installed app matches.
+		return fail(409, "needsUpload", "the edit needs the app rebuilt; "+s.revylUploadMsg(), nil)
+	}
 	sp, ok := s.currentSpec()
 	if !ok {
 		return fail(409, "noProject", errNoSpec.Error(), nil)
@@ -319,6 +323,15 @@ func (s *Server) fullBuild(target string, from http.Header, why *refusedError, k
 			"(navigation, @State and remember values, scroll positions) started over. Later edits hot-swap against this build."
 	}
 	return 200, m
+}
+
+// revylUploadMsg says why liveswap can't build, install and relaunch an app on a Revyl simulator,
+// and what to do instead: the app there is a build someone installed through loupe, and liveswap
+// doesn't install one itself.
+func (s *Server) revylUploadMsg() string {
+	return fmt.Sprintf("on a Revyl simulator that means installing a new build, which liveswap doesn't do. "+
+		"Build the app with LIVESWAP_EMBED_LOADER=1 ios/builder/baseline.sh <checkout> <module> iphonesimulator <xcodebuild args>, "+
+		"install the .app.zip it prints through loupe (POST /api/install?target=revyl:<session>), launch it through loupe with \"with\":[%q], then apply again", s.name())
 }
 
 // launchPid is the app's pid from a launch answer: top-level, or this extension's "with" entry.
