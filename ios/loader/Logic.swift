@@ -5,6 +5,18 @@
 import Foundation
 import CoreGraphics
 
+/// This process's launch id, which liveswap compares with the launch it last answered.
+enum LiveswapLaunchID {
+    /// `LIVESWAP_LAUNCH` in the launch environment (a local simulator or an iPhone), then
+    /// `LiveswapLaunch` in UserDefaults, which the launch argument `-LiveswapLaunch <id>` sets (a
+    /// Revyl simulator, whose launch takes arguments but no environment). Empty counts as unset.
+    static func pick(env: String?, defaults: String?) -> String? {
+        if let env, !env.isEmpty { return env }
+        if let defaults, !defaults.isEmpty { return defaults }
+        return nil
+    }
+}
+
 /// Stored properties read through `Mirror`, a superclass's included.
 enum LiveswapMirror {
     /// The value of the stored property `name` in `subject`'s class, or else in the nearest

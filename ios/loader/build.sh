@@ -3,10 +3,18 @@
 #   build.sh <simulator udid> [out dir]: for that simulator's arch and iOS version, signed ad hoc.
 #   build.sh iphoneos [out dir]: for any physical iPhone on iOS 17 or later, unsigned. dyld loads
 #     only a library signed by the app's own team, so whoever installs it signs it (loupe does).
+#   build.sh iphonesimulator <minos> [out dir]: for an arm64 simulator on iOS <minos> or later,
+#     signed ad hoc, with no simulator on this Mac. For an app that links the loader, such as one
+#     built for a Revyl simulator (ios/builder/baseline.sh with LIVESWAP_EMBED_LOADER=1).
 set -eu
-udid=${1:?simulator udid, or iphoneos}
+udid=${1:?simulator udid, iphoneos, or iphonesimulator <minos>}
 here=$(cd "$(dirname "$0")" && pwd)
-out=${2:-$here/.build}
+if [ "$udid" = iphonesimulator ]; then
+  ver=${2:?build.sh iphonesimulator <minos> [out dir]: name the lowest iOS version, such as 17.0}
+  out=${3:-$here/.build}
+else
+  out=${2:-$here/.build}
+fi
 mkdir -p "$out"
 if [ "$udid" = iphoneos ]; then
   # 17.0: the loader uses Observation.
@@ -20,6 +28,17 @@ if [ "$udid" = iphoneos ]; then
   echo "$out/liveswap_loader.dylib ($target, unsigned)"
   exit 0
 fi
+if [ "$udid" = iphonesimulator ]; then
+  arch=
+  case $ver in
+    *[!0-9.]* | .* | *. | *..*) ;;
+    1[7-9].* | [2-9][0-9].*) arch=arm64 ;;
+  esac
+  if [ "${arch:-}" != arm64 ]; then
+    echo "build.sh: iphonesimulator needs an iOS version of 17.0 or later, such as 27.0, not \"$ver\"." >&2
+    exit 1
+  fi
+else
 # The simulator's iOS version: 27.2 from runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2
 # or iOS-27-2-iPhone19-4. sh has no pipefail, so ver is checked, not the pipeline's status.
 ver=$(xcrun simctl list -j devices | python3 -c '
@@ -36,6 +55,7 @@ case $ver in
   *) echo "build.sh: no iOS simulator with UDID $udid in xcrun simctl list devices." >&2; exit 1 ;;
 esac
 arch=$(uname -m)
+fi
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 target="$arch-apple-ios$ver-simulator"
 xcrun --sdk iphonesimulator clang -c -target "$target" -isysroot "$sdk" "$here/entry.c" -o "$out/entry.o"

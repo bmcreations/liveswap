@@ -64,6 +64,8 @@ func answer(_ c: [String: Any]) -> Any {
         return String(decoding: LiveswapFolder.line(c["fields"] as! [String: Any])!, as: UTF8.self)
     case "reports":
         return LiveswapFolder.reports(launch: c["launch"] as? String)
+    case "launchID":
+        return LiveswapLaunchID.pick(env: c["env"] as? String, defaults: c["defaults"] as? String) ?? NSNull()
     case "descendant":
         let subject = subjects[c["subject"] as! String]!
         return Mirror(reflecting: subject).descendant(c["name"] as! String).map { "\($0)" } ?? NSNull()
@@ -301,3 +303,18 @@ class LogicTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def launch_id(self, env, defaults):
+        return self.ask(dict(op="launchID", env=env, defaults=defaults))[0]
+
+    def test_launch_id_from_the_environment_first(self):
+        self.assertEqual(self.launch_id("L1", "L2"), "L1")
+
+    def test_launch_id_from_a_launch_argument(self):
+        # A Revyl simulator's launch takes -LiveswapLaunch <id>, which lands in UserDefaults.
+        self.assertEqual(self.launch_id(None, "L2"), "L2")
+        self.assertEqual(self.launch_id("", "L2"), "L2")
+
+    def test_launch_id_unset(self):
+        self.assertIsNone(self.launch_id(None, None))
+        self.assertIsNone(self.launch_id("", ""))

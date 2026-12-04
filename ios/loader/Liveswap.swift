@@ -1,6 +1,8 @@
 // The liveswap loader for iOS. Adapted from an app's in-app hot-swap client so that it refers to
 // nothing in the app. build.sh compiles it into liveswap_loader.dylib, which is injected with
-// DYLD_INSERT_LIBRARIES; the app carries none of this.
+// DYLD_INSERT_LIBRARIES; the app carries none of this. The one exception is a build for a Revyl
+// simulator, which takes no injected library: ios/builder/baseline.sh with LIVESWAP_EMBED_LOADER=1
+// links the dylib into that Debug build.
 
 import UIKit
 import SwiftUI
@@ -13,8 +15,8 @@ import MachO
 ///
 /// The server is `LIVESWAP_SERVER` in the launch environment, then `LiveswapServer` in
 /// UserDefaults, then `defaultServer`. `LIVESWAP_DIR` wins over all three: a physical iPhone cannot
-/// reach liveswap on the Mac's loopback, so liveswap writes patches into the app's container instead. The loader exists only when injected, so an app that is not
-/// launched with it never fetches code.
+/// reach liveswap on the Mac's loopback, so liveswap writes patches into the app's container instead. The loader exists only when injected
+/// or, in a build for a Revyl simulator, linked, so an app built and launched without it never fetches code.
 ///
 /// The host here is an IP address, which ATS does not apply to.
 @MainActor
@@ -30,13 +32,19 @@ enum Liveswap {
             ?? UserDefaults.standard.string(forKey: "LiveswapServer") ?? defaultServer
     }
 
+    /// `LIVESWAP_LAUNCH` in the launch environment, then `LiveswapLaunch` in UserDefaults.
+    nonisolated static var launchID: String? {
+        LiveswapLaunchID.pick(env: ProcessInfo.processInfo.environment["LIVESWAP_LAUNCH"],
+                              defaults: UserDefaults.standard.string(forKey: "LiveswapLaunch"))
+    }
+
     static func start() {
         guard !started else { return }
         started = true
         let env = ProcessInfo.processInfo.environment
         let source: Poller.Source
         if let dir = env["LIVESWAP_DIR"], !dir.isEmpty {
-            source = .folder(URL(fileURLWithPath: dir, isDirectory: true), launch: env["LIVESWAP_LAUNCH"])
+            source = .folder(URL(fileURLWithPath: dir, isDirectory: true), launch: launchID)
         } else {
             source = .http(server)
         }
@@ -125,9 +133,9 @@ enum Liveswap {
         }
 
         let source: Source
-        /// `LIVESWAP_LAUNCH`, which liveswap set for this process. Over HTTP it goes on each poll and
-        /// report, so liveswap can tell this process from another app still polling the same port.
-        let launch = ProcessInfo.processInfo.environment["LIVESWAP_LAUNCH"].flatMap { $0.isEmpty ? nil : $0 }
+        /// The launch id liveswap set for this process (`Liveswap.launchID`). Over HTTP it goes on each
+        /// poll and report, so liveswap can tell this process from another app still polling the same port.
+        let launch = Liveswap.launchID
         /// Where downloaded patches go (HTTP only).
         let dir: URL
         /// Each type's digest in the last patch this process loaded (see `changed`). Empty at launch:
