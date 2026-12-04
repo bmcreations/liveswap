@@ -33,6 +33,9 @@ public final class Liveswap {
     // second copy of this class in a new class loader, with its own statics, so the guard has to
     // live somewhere every copy sees.
     static final String RUNNING = "dev.bmcreations.liveswap.server";
+
+    /** The loupe target start was given, or "". Set before the poll thread starts. */
+    static volatile String target = "";
     private static final long RECOMPOSE_CAP_MS = 5000L;
     private static final long QUIET_MS = 100L;
 
@@ -91,9 +94,11 @@ public final class Liveswap {
 
     /**
      * Starts the poll and watchdog threads and returns at once: the agent calls this on the main
-     * thread. Returns false, starting nothing, when a runtime already polls in this process.
+     * thread. Returns false, starting nothing, when a runtime already polls in this process. target
+     * is the loupe target the app was launched on, or "" when the agent was given none; the runtime
+     * sends it on /next and in each report.
      */
-    public static boolean start(Context context, String server) {
+    public static boolean start(Context context, String server, String target) {
         synchronized (System.getProperties()) {
             String running = System.getProperty(RUNNING);
             if (running != null) {
@@ -103,6 +108,7 @@ public final class Liveswap {
             System.setProperty(RUNNING, server);
         }
         installLocalOpener();
+        Liveswap.target = target == null ? "" : target;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         final String base = server.endsWith("/") ? server.substring(0, server.length() - 1) : server;
         Thread t = new Thread(new Runnable() {
@@ -123,7 +129,7 @@ public final class Liveswap {
                 Liveswap.report(base, body);
             }
         });
-        Poller p = new Poller(base, new Poller.Applier() {
+        Poller p = new Poller(base, target, new Poller.Applier() {
             @Override
             public void apply(String notice, long seq) {
                 Liveswap.apply(base, context, notice, seq);
@@ -387,6 +393,7 @@ public final class Liveswap {
 
     static void report(String base, JSONObject body) {
         try {
+            if (!target.isEmpty()) body.put("target", target);
             Http.post(base + "/report", body.toString().getBytes(StandardCharsets.UTF_8), Poller.READ_TIMEOUT_MS);
         } catch (Throwable ignored) {
         }

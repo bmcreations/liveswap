@@ -227,10 +227,10 @@ func noticeSeq(n map[string]any) int64 {
 
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	launch := r.URL.Query().Get("launch")
+	launch, target := r.URL.Query().Get("launch"), r.URL.Query().Get("target")
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
-	if s.staleLoader(launch) != "" {
+	if s.staleLoader(launch, target) != "" {
 		// Held for the whole long poll, so the app polls again in 30 s rather than at once, and
 		// left out of polling(): it is not the app the next apply is for.
 		select {
@@ -255,7 +255,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		n, ch := s.latest, s.changed
 		s.mu.Unlock()
-		if noticeSeq(n) > after && s.staleLoader(launch) == "" {
+		if noticeSeq(n) > after && s.staleLoader(launch, target) == "" {
 			writeJSON(w, 200, n)
 			return
 		}
@@ -309,7 +309,8 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		rec = map[string]any{"raw": string(raw)}
 	}
 	launch, _ := rec["launch"].(string)
-	if why := s.staleLoader(launch); why != "" {
+	target, _ := rec["target"].(string)
+	if why := s.staleLoader(launch, target); why != "" {
 		// Kept in the log, but no apply waits on it.
 		rec["receivedAt"] = time.Now().UnixMilli()
 		rec["ignored"] = why
@@ -325,17 +326,24 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // staleLoader says why an app polling /next or posting /report over HTTP is not the one liveswap
-// last launched, or "" when it may be. launch is the LIVESWAP_LAUNCH the app sends; a loader that
-// sends none (an older loader, an app started by hand, Android) is only turned away while the last
-// launch is on a physical iPhone, which never uses HTTP. Without this, an app left running on a
-// simulator takes the phone's patch, fails to load it, and its report answers the phone's apply.
-func (s *Server) staleLoader(launch string) string {
+// last launched, or "" when it may be. launch is the LIVESWAP_LAUNCH an iOS loader sends; target is
+// the loupe target id the Android runtime sends. An app that sends neither (an older loader or
+// runtime, an app started by hand) is only turned away while the last launch is on a physical
+// iPhone, which never uses HTTP. Without this, an app left running on a simulator or another
+// Android device takes the current launch's patch, and its report can answer that launch's apply.
+//
+// Android sends its target rather than a launch id because loupe asks /launch-spec, and so starts a
+// new launch, even when it then finds the agent already attached to the running process; that
+// process keeps the options it was attached with.
+func (s *Server) staleLoader(launch, target string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case launch != "" && s.launchID != "" && launch != s.launchID:
 		return "from launch " + launch + ", not the current launch " + s.launchID
-	case launch == "" && s.lastLaunch.Platform == "ios-device":
+	case target != "" && s.lastLaunch.Target != "" && target != s.lastLaunch.Target:
+		return "from target " + target + ", not the last launch's target " + s.lastLaunch.Target
+	case launch == "" && target == "" && s.lastLaunch.Platform == "ios-device":
 		return "over HTTP while the last launch is on a physical iPhone"
 	}
 	return ""

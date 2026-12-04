@@ -19,6 +19,9 @@ import (
 var (
 	udidRe = regexp.MustCompile(`^[0-9A-Fa-f-]{36}$`)
 	abiRe  = regexp.MustCompile(`^(arm64-v8a|x86_64)$`)
+	// optionValueRe is loupe's rule for an agent option's value (loupe docs/extensions.md,
+	// "What loupe checks").
+	optionValueRe = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,200}$`)
 )
 
 // launchSpecRequest is what loupe sends before a launch that names this
@@ -144,11 +147,18 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 		// The abstract socket the runtime dials: loupe runs `adb reverse localabstract:<name>
 		// tcp:<our port>` on each launch, so the app needs no INTERNET permission.
 		sock := s.name()
+		opts := map[string]string{"runtime": "@dex", "server": "local://" + sock}
+		// The runtime sends its target on /next and in reports, so staleLoader can turn away an
+		// app still attached on another device. Left out when loupe's check on option values
+		// would refuse it (and with it the launch).
+		if optionValueRe.MatchString(req.Target) {
+			opts["target"] = req.Target
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"agent": map[string]any{
 				"so":      so,
 				"dex":     dex,
-				"options": map[string]string{"runtime": "@dex", "server": "local://" + sock},
+				"options": opts,
 			},
 			"reverse": sock,
 		})

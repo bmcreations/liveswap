@@ -9,9 +9,9 @@ how one apply moves through them, [limits.md](limits.md) lists what hasn't run, 
 | Route | Token | Used for |
 | --- | --- | --- |
 | `GET /seq` | no | The app reads the sequence number before its first `/next` poll |
-| `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH` |
+| `GET /next` | no | The app's long poll; answers each patch's notice. The iOS loader adds `&launch=`, its `LIVESWAP_LAUNCH`; the Android runtime adds `&target=`, the loupe target it was launched on |
 | `GET /patches/<name>` | no | The app downloads the patch files; also lists the directory |
-| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch` |
+| `POST /report` | no | The app reports a patch, or a start (`baseline` on iOS, `attach` on Android). The iOS loader adds `launch`, the Android runtime `target` |
 | `GET /healthz` | no | Health check; returns only `ok` and `polling` |
 | `POST /launch-spec` | no | Loupe asks how to launch an app that names the extension in `"with"` |
 | `POST /apply` | yes | Build a patch, publish it and answer with the settled screen; see [below](#post-applytargetloupe-target-id) |
@@ -32,7 +32,10 @@ so how the app reaches it depends on where the app runs:
   guarantee.
 - Physical Android device: run `adb reverse tcp:18492 tcp:18492`, then the app polls
   `127.0.0.1:18492`. `adb reverse` is the route this doc uses (`ssh -R` or a relay would also
-  work), and the app's poll URL must point at `127.0.0.1` for it.
+  work), and the app's poll URL must point at `127.0.0.1` for it. A launch through loupe needs
+  neither: it uses the abstract socket under "[Launch through loupe](#launch-through-loupe)",
+  which has run on a phone over USB and on a Firebase device (a Firebase device needs loupe #198;
+  see [limits.md](limits.md)).
 
 An app whose debug client hard-codes another base URL, such as a VPN address, won't reach a
 loopback-only listener until that URL changes. Until then, `-addr` can be set to the app's
@@ -153,7 +156,7 @@ the answer:
 | Target | The extension answers | Loupe |
 | --- | --- | --- |
 | iOS simulator | `env`: `DYLD_INSERT_LIBRARIES`, the loader built for that simulator, `LIVESWAP_SERVER`, the listen address, and `LIVESWAP_LAUNCH` | Launches with them as `SIMCTL_CHILD_*`, the loader joined with the camera shim when one is staged. A running app is relaunched |
-| Android | The agent `.so` for the device's ABI, the runtime dex, options `runtime=@dex,server=local://liveswap`, and `reverse: liveswap` | Runs `adb reverse localabstract:liveswap tcp:<port>` on every launch, then attaches the agent once the app is up, unless its `.so` is already in the process's maps |
+| Android | The agent `.so` for the device's ABI, the runtime dex, options `runtime=@dex,server=local://liveswap,target=<loupe target>`, and `reverse: liveswap` | Runs `adb reverse localabstract:liveswap tcp:<port>` on every launch, then attaches the agent once the app is up, unless its `.so` is already in the process's maps |
 
 On Android the runtime reaches the extension over that abstract socket with `LocalSocket`, so the
 app needs no `INTERNET` permission. In an app without it, a TCP socket to the reverse failed with
@@ -276,7 +279,12 @@ other than the current one is from an app left running from an earlier launch, s
 open on a simulator after a launch on a phone: the poll is held for its 30 s and answers 204, and
 the report goes to the report log marked `ignored` without answering any apply. An app that sends
 no `launch` (an older loader, one started by hand, Android) is turned away only while the last
-launch is on a physical iPhone, which never polls over HTTP.
+launch is on a physical iPhone, which never polls over HTTP. The Android runtime sends the loupe
+`target` it was launched on instead, and one from a target other than the last launch's is turned
+away the same way, such as an app left open on an emulator after a launch on a phone. Loupe asks
+for a launch spec even when the agent is already attached, which starts a new launch, so Android
+can't be matched on `launch`. A runtime started by hand, or launched on a target whose id loupe
+wouldn't accept as an option value, sends no `target` and isn't turned away.
 `/healthz` takes none either because it is a health check; it returns only `ok` and `polling`.
 `POST /launch-spec` takes none because loupe calls it without credentials. It builds the loader or
 agent for the target it names, at most once per key, and answers file paths, so any local process

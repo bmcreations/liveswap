@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -835,20 +836,74 @@ func TestAnotherLaunchNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
 	}
 }
 
+// An Android app left attached on another device, here an emulator after a launch on a phone,
+// must not take the phone's patch or answer its apply. The runtime has no launch id (an agent
+// loupe already attached is not attached again), so it sends its loupe target instead.
+func TestAnotherAndroidTargetNeitherTakesThePatchNorAnswersTheApply(t *testing.T) {
+	g := newRig(t, "true")
+	g.s.mu.Lock()
+	g.s.launchID = "new"
+	g.s.lastLaunch = launchRecord{Target: "SM02G4061915766", Platform: "android", Package: "com.x"}
+	g.s.mu.Unlock()
+	seq := g.s.nextSeq()
+	if code := publish(g, "Bearer tok", fmt.Sprintf(`{"seq":%d,"name":"x"}`, seq)); code != 204 {
+		t.Fatalf("publish %d", code)
+	}
+	next := func(target string) int {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/next?after=%d&target=%s", g.ts.URL, seq-1, url.QueryEscape(target)), nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0 // held past the timeout
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := next("emulator-5554"); code != 0 {
+		t.Fatalf("emulator: /next answered %d; want it held", code)
+	}
+	if code := next("SM02G4061915766"); code != 200 {
+		t.Fatalf("phone: /next answered %d; want 200", code)
+	}
+	report := func(target string) {
+		resp, err := http.Post(g.ts.URL+"/report", "application/json",
+			strings.NewReader(fmt.Sprintf(`{"event":"patch","seq":%d,"ok":true,"target":%q}`, seq, target)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	applied := func() int64 { g.s.mu.Lock(); defer g.s.mu.Unlock(); return g.s.applied }
+	report("emulator-5554")
+	if applied() == seq {
+		t.Fatal("a report from the emulator counted as applied")
+	}
+	report("SM02G4061915766")
+	if applied() != seq {
+		t.Fatal("a report from the launched phone did not count")
+	}
+}
+
 func TestStaleLoader(t *testing.T) {
 	for _, tc := range []struct {
-		current, platform, launch string
-		stale                     bool
+		current, platform, lastTarget, launch, target string
+		stale                                         bool
 	}{
-		{"new", "ios-simulator", "new", false},
-		{"new", "ios-simulator", "old", true},
-		{"new", "ios-simulator", "", false}, // an older loader or an app started by hand
-		{"", "android", "old", false},       // no launch-spec answered yet
-		{"new", "ios-device", "", true},     // a phone never polls over HTTP
-		{"new", "ios-device", "new", false},
+		{"new", "ios-simulator", "", "new", "", false},
+		{"new", "ios-simulator", "", "old", "", true},
+		{"new", "ios-simulator", "", "", "", false}, // an older loader or an app started by hand
+		{"", "android", "", "old", "", false},       // no launch-spec answered yet
+		{"new", "ios-device", "", "", "", true},     // a phone never polls over HTTP
+		{"new", "ios-device", "", "new", "", false},
+		{"new", "android", "SM02", "", "SM02", false},
+		{"new", "android", "SM02", "", "emulator-5554", true},
+		{"new", "android", "SM02", "", "", false},                     // attach.sh, or a runtime from before target=
+		{"new", "ios-device", "ios:PHONE", "", "emulator-5554", true}, // an Android app while the last launch is a phone
+		{"new", "android", "", "", "emulator-5554", false},            // no target recorded
 	} {
-		s := &Server{launchID: tc.current, lastLaunch: launchRecord{Platform: tc.platform}}
-		if got := s.staleLoader(tc.launch) != ""; got != tc.stale {
+		s := &Server{launchID: tc.current, lastLaunch: launchRecord{Platform: tc.platform, Target: tc.lastTarget}}
+		if got := s.staleLoader(tc.launch, tc.target) != ""; got != tc.stale {
 			t.Errorf("%+v: stale %v", tc, got)
 		}
 	}

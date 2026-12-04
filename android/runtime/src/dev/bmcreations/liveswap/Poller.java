@@ -1,6 +1,8 @@
 package dev.bmcreations.liveswap;
 
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,13 +38,21 @@ final class Poller {
     private static final Pattern NUMBER = Pattern.compile("\\s*(-?\\d+)(?![.\\deE])");
 
     final String base;
+    /** "&target=<id>" for /next, or "" when the agent passed no target. */
+    final String targetQuery;
     final Applier applier;
     final Log log;
     long retryMs = 1000;
     long seq = -1;
 
-    Poller(String base, Applier applier, Log log) {
+    /**
+     * target is the loupe target the app was launched on, or "". The server holds a /next that
+     * names another target than its last launch's, so an app left attached on one device takes no
+     * patch built for another.
+     */
+    Poller(String base, String target, Applier applier, Log log) {
         this.base = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+        this.targetQuery = target == null || target.isEmpty() ? "" : "&target=" + encode(target);
         this.applier = applier;
         this.log = log;
     }
@@ -65,7 +75,7 @@ final class Poller {
         }
         for (long sent = 0; sent < requests; sent++) {
             try {
-                Http.Reply r = Http.get(base + "/next?after=" + seq, POLL_READ_TIMEOUT_MS);
+                Http.Reply r = Http.get(base + "/next?after=" + seq + targetQuery, POLL_READ_TIMEOUT_MS);
                 if (r.code == 204) {
                     long cur = readSeq();
                     if (cur < seq) {
@@ -127,5 +137,13 @@ final class Poller {
 
     private static String clip(String s) {
         return s.length() > 200 ? s.substring(0, 200) + "..." : s;
+    }
+
+    private static String encode(String s) {
+        try {
+            return URLEncoder.encode(s, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            throw new AssertionError(e); // every JVM has UTF-8
+        }
     }
 }
