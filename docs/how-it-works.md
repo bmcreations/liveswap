@@ -43,6 +43,11 @@ More: [`POST /apply`](reference.md#post-applytargetloupe-target-id) and
 [When the screenshot is taken](notes/screenshot-timing.md) and
 [Where the time went](notes/time-budget.md) in the notes.
 
+While the apply runs, the app shows the edit pill: liveswap opens a loupe transaction once the
+before-shot is in, and the app's poll carries the pill alongside the notices. The pill comes down
+before the patch is applied and stays down until the settle shots are in, then shows a check. See
+[The edit pill](reference.md#the-edit-pill).
+
 ## iOS: a patch dylib per apply
 
 The app is a Debug build with two Swift flags, `-enable-implicit-dynamic` and

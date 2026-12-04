@@ -17,6 +17,9 @@ import java.util.regex.Pattern;
  * of range or a seq too big for a long: on the app's poll thread one would reach the app's
  * uncaught handler, which kills the app.
  *
+ * With a Pill.Shower set, it also asks for the edit pill (pill= on /next) and hands each pill to
+ * the shower before the notice that came with it, if any, goes to the applier.
+ *
  * No android.* here, so the host test runs it against the real server.
  */
 final class Poller {
@@ -44,6 +47,10 @@ final class Poller {
     final Log log;
     long retryMs = 1000;
     long seq = -1;
+    /** Shows the edit pill (Pill), or null for a poll that does not ask for it. */
+    Pill.Shower pill;
+    /** The seq of the last pill handed to pill; 0 asks for the current one. */
+    long pillSeq = 0;
 
     /**
      * target is the loupe target the app was launched on, or "". The server holds a /next that
@@ -75,7 +82,8 @@ final class Poller {
         }
         for (long sent = 0; sent < requests; sent++) {
             try {
-                Http.Reply r = Http.get(base + "/next?after=" + seq + targetQuery, POLL_READ_TIMEOUT_MS);
+                String pillQuery = pill == null ? "" : "&pill=" + pillSeq;
+                Http.Reply r = Http.get(base + "/next?after=" + seq + pillQuery + targetQuery, POLL_READ_TIMEOUT_MS);
                 if (r.code == 204) {
                     long cur = readSeq();
                     if (cur < seq) {
@@ -86,6 +94,16 @@ final class Poller {
                 }
                 if (r.code != 200) throw new IOException("GET /next answered " + r.code);
                 String notice = r.text();
+                if (pill != null) {
+                    // The pill comes first: a patch notice carries pill null, and the pill must be
+                    // off the screen before the patch lands and liveswap starts taking screenshots.
+                    Pill.Reply pr = Pill.read(notice);
+                    if (pr != null) {
+                        pillSeq = pr.seq;
+                        pill.show(pr.pill);
+                        if (!pr.notice) continue; // only the pill changed
+                    }
+                }
                 long n = seqOf(notice);
                 if (n <= seq) throw new IOException("GET /next?after=" + seq + " answered seq " + n);
                 seq = n;
