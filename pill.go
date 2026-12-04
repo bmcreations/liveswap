@@ -32,6 +32,7 @@ type transaction struct {
 	Text      string `json:"text"`
 	Files     int    `json:"files"`
 	Detail    string `json:"detail"`
+	Accent    string `json:"accent"` // the agent's cursor colour; loupe #208 and later
 	OpenedAt  int64  `json:"openedAt"`
 	ExpiresAt int64  `json:"expiresAt"`
 	Seq       int64  `json:"seq"`
@@ -214,7 +215,7 @@ func pillFor(t *transaction, now int64) map[string]any {
 		if ttl <= 0 {
 			return nil
 		}
-		return map[string]any{"id": t.ID, "state": "working", "text": workingText(t), "expiresAt": t.ExpiresAt, "accent": agentAccent(t.Agent)}
+		return map[string]any{"id": t.ID, "state": "working", "text": workingText(t), "expiresAt": t.ExpiresAt, "accent": txAccent(t)}
 	case "done":
 		text := "Updated"
 		if t.Detail != "" {
@@ -231,10 +232,31 @@ func pillFor(t *transaction, now int64) map[string]any {
 	return nil // expired, cancelled
 }
 
-// cursorPalette is loupe's agent cursor colours, in web/cursor.js's PALETTE order. The working
-// pill's outline takes the agent's colour from it, so the pill on the device matches the cursor
-// in loupe's viewer. A change there needs the same change here.
+// cursorPalette is loupe's agent cursor colours, in web/cursor.js's PALETTE order. It is the
+// fallback for a loupe older than #208, whose transactions don't carry the agent's accent; the
+// working pill's outline then still matches the cursor in loupe's viewer.
 var cursorPalette = [...]string{"#FFB020", "#8B5CF6", "#EC4899", "#3B82F6"}
+
+// txAccent is the working pill's outline colour: the accent loupe set on the transaction when it
+// opened, or agentAccent when loupe sent none or something other than #RRGGBB.
+func txAccent(t *transaction) string {
+	if isHexColour(t.Accent) {
+		return t.Accent
+	}
+	return agentAccent(t.Agent)
+}
+
+func isHexColour(s string) bool {
+	if len(s) != 7 || s[0] != '#' {
+		return false
+	}
+	for _, c := range s[1:] {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return true
+}
 
 // agentAccent is the cursor colour loupe's viewer gives agent: web/cursor.js agentColor, a hash
 // of the name's code points.
