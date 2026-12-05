@@ -959,8 +959,8 @@ func liveswapBundleUUIDs() -> [String] {
 /// controller, so the app keeps the status bar. `Liveswap.refresh` leaves it out of the windows it
 /// redraws.
 ///
-/// On iOS 26 and later, with Reduce Motion off, the pill comes out of the Dynamic Island as a
-/// Liquid Glass droplet and goes back into it, see `emerge`. Where there is no island to line up
+/// On iOS 26 and later, with Reduce Motion off, the pill splits off the Dynamic Island like a drop
+/// of black ink, a Liquid Glass droplet, and goes back into it, see `emerge`. Where there is no island to line up
 /// with, the droplet comes out of the top edge instead.
 @MainActor enum LiveswapPillView {
     final class Window: UIWindow {
@@ -1022,7 +1022,10 @@ func liveswapBundleUUIDs() -> [String] {
         static let glassTint = UIColor.black
         /// How close the droplet and the stand-in come before their glass joins. Less than the
         /// gap between the island and the resting pill (about 17 pt), so they part before it stops.
-        static let glassSpacing: CGFloat = 10
+        static let glassSpacing: CGFloat = 30
+        /// The droplet while it travels: a little narrower and taller than the pill's height, a drop.
+        static let dropWidth: CGFloat = 0.9
+        static let dropHeight: CGFloat = 1.1
     }
 
     /// The pill's motion, all in one place too. With Reduce Motion on, a state change is a short
@@ -1065,15 +1068,26 @@ func liveswapBundleUUIDs() -> [String] {
         /// Glass fades in over about this long after it is shown, so it is shown where it can't be
         /// seen (under the island, above the top edge, behind the capsule) and only moves after.
         static let warm: TimeInterval = 0.3
-        /// The droplet's spring out of the island, and the capsule fading in over it once the
-        /// droplet is within about 6% of its place, so the two don't show as one pill above another.
-        static let emerge: TimeInterval = 0.55
-        static let emergeBounce: CGFloat = 0.12
-        static let emergeFadeDelay: TimeInterval = 0.4
+        /// Out of the island like a drop of ink: a small droplet pulls down out of the island's lower
+        /// edge while the glass under the island draws up, so the neck between them stretches and
+        /// pinches off; then the droplet spreads sideways to the pill's width.
+        static let pull: TimeInterval = 0.42
+        static let pullBounce: CGFloat = 0.18
+        /// The spread starts before the pull has quite settled, so the two read as one motion.
+        static let spreadDelay: TimeInterval = 0.28
+        static let spread: TimeInterval = 0.42
+        static let spreadBounce: CGFloat = 0.32
+        /// The capsule fades in over the droplet near the end of the spread.
+        static let emergeFadeDelay: TimeInterval = 0.52
         static let emergeFade: TimeInterval = 0.15
-        /// Back in: the capsule hands over to the droplet, which goes up into the island.
+        static let emerge: TimeInterval = spreadDelay + spread
+        /// Back in, the same steps reversed: the capsule hands over to the droplet, which narrows to
+        /// a drop and rises into the island, the neck forming as it nears. The droplet holds the
+        /// capsule's shape until the capsule has faded, so it never shows inside it.
         static let absorbFade: TimeInterval = 0.1
-        static let absorb: TimeInterval = 0.42
+        static let narrow: TimeInterval = 0.22
+        static let riseDelay: TimeInterval = absorbFade + 0.12
+        static let rise: TimeInterval = 0.4
     }
 
     /// Where the Dynamic Island is. Apple publishes no frame for it, so this is a table per model in
@@ -1233,10 +1247,11 @@ func liveswapBundleUUIDs() -> [String] {
         CATransaction.flush()
     }
 
-    /// The pill comes out of the island: the droplet starts merged with the stand-in over the
-    /// island, springs down to the capsule's place, its glass stretching away from the stand-in
-    /// until the two part, and the capsule fades in over it. Without an island, the stand-in sits
-    /// just above the top edge and the droplet comes out of that.
+    /// The pill comes out of the island like a drop of ink: a droplet the pill's height starts
+    /// inside the island's lower edge, merged with the stand-in there, and pulls down to the pill's
+    /// place while the stand-in draws up inside the island, so the glass between them necks and
+    /// pinches off. The droplet then spreads to the pill's width and the capsule fades in over it.
+    /// Without an island, the stand-in sits just above the top edge and the droplet comes out of that.
     @available(iOS 26, *)
     private static func emerge(_ window: Window) {
         glassRun += 1
@@ -1246,12 +1261,19 @@ func liveswapBundleUUIDs() -> [String] {
         capsule.alpha = 0
         let from = source(in: window)
         let to = capsule.frame
-        UIView.performWithoutAnimation { stage(window, anchor: from, drop: from) }
+        let path = inkPath(from: from, to: to)
+        UIView.performWithoutAnimation { stage(window, anchor: from, drop: path.seed) }
         window.isHidden = false
         DispatchQueue.main.asyncAfter(deadline: .now() + Motion.warm) {
             guard run == glassRun else { return }
-            UIView.animate(springDuration: Motion.emerge, bounce: Motion.emergeBounce) {
-                drop.frame = glass.contentView.convert(to, from: window)
+            let c = glass.contentView
+            UIView.animate(springDuration: Motion.pull, bounce: Motion.pullBounce) {
+                drop.frame = c.convert(path.drop, from: window)
+                anchor.frame = c.convert(path.tight, from: window)
+            }
+            UIView.animate(springDuration: Motion.spread, bounce: Motion.spreadBounce, initialSpringVelocity: 0,
+                           delay: Motion.spreadDelay, options: [.beginFromCurrentState]) {
+                drop.frame = c.convert(to, from: window)
             } completion: { _ in
                 if run == glassRun { glass.isHidden = true }
             }
@@ -1261,8 +1283,8 @@ func liveswapBundleUUIDs() -> [String] {
         }
     }
 
-    /// The pill goes back in: the capsule hands over to the droplet in its place, which goes up
-    /// into the island (or the top edge) and merges with the stand-in there.
+    /// The pill goes back in: the capsule hands over to the droplet in its place, which narrows to
+    /// a drop and rises into the island (or the top edge), necking into the stand-in as it nears.
     @available(iOS 26, *)
     private static func reabsorb(_ window: Window, completion: @escaping (Bool) -> Void) {
         glassRun += 1
@@ -1270,19 +1292,42 @@ func liveswapBundleUUIDs() -> [String] {
         let from = CGRect(x: capsule.center.x - capsule.bounds.width / 2, y: capsule.center.y - capsule.bounds.height / 2,
                           width: capsule.bounds.width, height: capsule.bounds.height)
         let to = source(in: window)
-        UIView.performWithoutAnimation { stage(window, anchor: to, drop: from) }
+        let path = inkPath(from: to, to: from)
+        UIView.performWithoutAnimation { stage(window, anchor: path.tight, drop: from) }
         DispatchQueue.main.asyncAfter(deadline: .now() + Motion.warm) {
             guard run == glassRun else { return }
+            let c = glass.contentView
             UIView.animate(withDuration: Motion.absorbFade, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
                 capsule.alpha = 0
             }
-            UIView.animate(springDuration: Motion.absorb, bounce: 0) {
-                drop.frame = glass.contentView.convert(to, from: window)
+            UIView.animate(springDuration: Motion.narrow, bounce: 0, initialSpringVelocity: 0,
+                           delay: Motion.absorbFade, options: [.beginFromCurrentState]) {
+                drop.frame = c.convert(path.drop, from: window)
+            }
+            UIView.animate(springDuration: Motion.rise, bounce: 0, initialSpringVelocity: 0,
+                           delay: Motion.riseDelay, options: [.beginFromCurrentState]) {
+                drop.frame = c.convert(path.seed, from: window)
+                anchor.frame = c.convert(to, from: window)
             } completion: { finished in
                 if run == glassRun { glass.isHidden = true }
                 completion(finished)
             }
         }
+    }
+
+    /// The frames an ink drop passes through between `source` (the island or the top-edge
+    /// stand-in) and the pill at `pill`, all in the window's coordinates: `seed`, the droplet
+    /// hidden inside the source's lower edge; `tight`, the stand-in drawn up inside the source,
+    /// far enough from the droplet at rest for the neck to pinch off; `drop`, the droplet at the
+    /// pill's place before it spreads.
+    private static func inkPath(from source: CGRect, to pill: CGRect) -> (seed: CGRect, tight: CGRect, drop: CGRect) {
+        let w = pill.height * Look.dropWidth, h = pill.height * Look.dropHeight
+        let seedSide = min(pill.height, source.height)
+        let seed = CGRect(x: source.midX - seedSide / 2, y: source.maxY - seedSide, width: seedSide, height: seedSide)
+        let tight = CGRect(x: source.midX - source.width * 0.3, y: source.minY,
+                           width: source.width * 0.6, height: source.height * 0.5)
+        let drop = CGRect(x: pill.midX - w / 2, y: pill.midY - h / 2, width: w, height: h)
+        return (seed, tight, drop)
     }
 
     /// Ends a coming or going at once when the window turns or resizes mid-way, since its glass
