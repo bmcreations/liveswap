@@ -952,15 +952,33 @@ func liveswapBundleUUIDs() -> [String] {
 /// agent edits, a green check and "Updated in 0.3 s" when the change lands, a red "!" and "Edit
 /// failed" when it doesn't.
 ///
-/// The pill has its own window above the app's: a clear band across the top with the capsule
-/// centred in it. The window never becomes key, answers no touches (`hitTest` is nil, so a tap on
-/// the pill reaches the app under it), and hides itself from accessibility, so loupe's UI tree and
-/// VoiceOver see the app alone. It has no root view controller, so the app keeps the status bar.
-/// `Liveswap.refresh` leaves it out of the windows it redraws.
+/// The pill has its own window above the app's: clear and the size of the scene, with the capsule
+/// centred under the status bar or the island. The window never becomes key, answers no touches
+/// (`hitTest` is nil, so a tap on the pill reaches the app under it), and hides itself from
+/// accessibility, so loupe's UI tree and VoiceOver see the app alone. It has no root view
+/// controller, so the app keeps the status bar. `Liveswap.refresh` leaves it out of the windows it
+/// redraws.
+///
+/// On iOS 26 and later, with Reduce Motion off, the pill comes out of the Dynamic Island as a
+/// Liquid Glass droplet and goes back into it, see `emerge`. Where there is no island to line up
+/// with, the droplet comes out of the top edge instead.
 @MainActor enum LiveswapPillView {
     final class Window: UIWindow {
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
         override var canBecomeKey: Bool { false }
+        private var laidOut = CGSize.zero
+        /// `geometry` resizes the window when its scene turns or is resized, so the capsule
+        /// moves back to the top centre, and glass laid out for the old size goes.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if bounds.size != laidOut {
+                // The first layout comes after the first emerge has staged its glass; only a later
+                // size is a turn or resize.
+                if laidOut != .zero { LiveswapPillView.dropGlass(self) }
+                laidOut = bounds.size
+            }
+            LiveswapPillView.center(self)
+        }
     }
 
     /// The pill's look, all in one place so a later design replaces it in one edit: the Lens design,
@@ -999,6 +1017,12 @@ func liveswapBundleUUIDs() -> [String] {
         static let top: CGFloat = 6
         /// The pill never comes closer than this to the screen's sides.
         static let margin: CGFloat = 16
+        /// The droplet and the stand-in over the island, black like the island so the two read as
+        /// one while merged. The capsule takes over from the droplet at rest.
+        static let glassTint = UIColor.black
+        /// How close the droplet and the stand-in come before their glass joins. Less than the
+        /// gap between the island and the resting pill (about 17 pt), so they part before it stops.
+        static let glassSpacing: CGFloat = 10
     }
 
     /// The pill's motion, all in one place too. With Reduce Motion on, a state change is a short
@@ -1038,14 +1062,103 @@ func liveswapBundleUUIDs() -> [String] {
         static let dwellFailedMs = 3000
         /// At most one haptic this often.
         static let hapticGap: CFTimeInterval = 1
+        /// Glass fades in over about this long after it is shown, so it is shown where it can't be
+        /// seen (under the island, above the top edge, behind the capsule) and only moves after.
+        static let warm: TimeInterval = 0.3
+        /// The droplet's spring out of the island, and the capsule fading in over it once the
+        /// droplet is within about 6% of its place, so the two don't show as one pill above another.
+        static let emerge: TimeInterval = 0.55
+        static let emergeBounce: CGFloat = 0.12
+        static let emergeFadeDelay: TimeInterval = 0.4
+        static let emergeFade: TimeInterval = 0.15
+        /// Back in: the capsule hands over to the droplet, which goes up into the island.
+        static let absorbFade: TimeInterval = 0.1
+        static let absorb: TimeInterval = 0.42
+    }
+
+    /// Where the Dynamic Island is. Apple publishes no frame for it, so this is a table per model in
+    /// native pixels, phone upright, each read on that model's simulator from UIKit's own record of
+    /// the sensor housing (`UIScreen._exclusionArea`). Native pixels, so the rect holds under
+    /// Display Zoom too. The island only counts on a phone, upright, with the app full screen;
+    /// anywhere else the droplet comes out of the top edge.
+    @MainActor enum Island {
+        static let pixels: [String: CGRect] = [
+            // 14 Pro, 15, 15 Pro, 16: 393 x 852 pt
+            "iPhone15,2": CGRect(x: 402, y: 34, width: 375, height: 110),
+            "iPhone15,4": CGRect(x: 402, y: 34, width: 375, height: 110),
+            "iPhone16,1": CGRect(x: 402, y: 34, width: 375, height: 110),
+            "iPhone17,3": CGRect(x: 402, y: 34, width: 375, height: 110),
+            // 14 Pro Max, 15 Plus, 15 Pro Max, 16 Plus: 430 x 932 pt
+            "iPhone15,3": CGRect(x: 457, y: 34, width: 376, height: 110),
+            "iPhone15,5": CGRect(x: 457, y: 34, width: 376, height: 110),
+            "iPhone16,2": CGRect(x: 457, y: 34, width: 376, height: 110),
+            "iPhone17,4": CGRect(x: 457, y: 34, width: 376, height: 110),
+            // 16 Pro, 17 Pro, 17: 402 x 874 pt. Not quite centred: 415 left of it, 416 right.
+            "iPhone17,1": CGRect(x: 415, y: 42, width: 375, height: 110),
+            "iPhone18,1": CGRect(x: 415, y: 42, width: 375, height: 110),
+            "iPhone18,3": CGRect(x: 415, y: 42, width: 375, height: 110),
+            // 16 Pro Max, 17 Pro Max: 440 x 956 pt
+            "iPhone17,2": CGRect(x: 472, y: 42, width: 376, height: 110),
+            "iPhone18,2": CGRect(x: 472, y: 42, width: 376, height: 110),
+            // Air: 420 x 912 pt
+            "iPhone18,4": CGRect(x: 442, y: 60, width: 376, height: 110),
+            // 18 Pro and 18 Pro Max, the smaller island: 402 x 874 and 440 x 956 pt
+            "iPhone19,2": CGRect(x: 461, y: 42, width: 284, height: 110),
+            "iPhone19,3": CGRect(x: 518, y: 42, width: 284, height: 110),
+        ]
+
+        /// The island in `window`'s coordinates, or nil when the pill has no island to line up with.
+        static func rect(in window: UIWindow) -> CGRect? {
+            guard let scene = window.windowScene,
+                  scene.traitCollection.userInterfaceIdiom == .phone,
+                  scene.effectiveGeometry.interfaceOrientation == .portrait,
+                  window.bounds.size == scene.screen.bounds.size else { return nil }
+            let screen = scene.screen
+            guard let px = pixels[model] else { return exclusion(screen) }
+            let s = screen.nativeScale
+            return CGRect(x: px.minX / s, y: px.minY / s, width: px.width / s, height: px.height / s)
+        }
+
+        /// For a model the table doesn't have yet: UIKit's private record of the housing, when it
+        /// is there and shaped like an island (below the top edge, centred, wider than tall). A
+        /// notch or a punch hole isn't, so those phones get the top edge.
+        private static func exclusion(_ screen: UIScreen) -> CGRect? {
+            let key = "_exclusionArea"
+            guard screen.responds(to: NSSelectorFromString(key)),
+                  let shape = screen.value(forKey: key) as? NSObject,
+                  shape.responds(to: NSSelectorFromString("rect")),
+                  let r = shape.value(forKey: "rect") as? CGRect,
+                  r.minY > 0, r.width > r.height, abs(r.midX - screen.bounds.midX) < 2 else { return nil }
+            return r
+        }
+
+        /// The hardware model, "iPhone18,1"; the simulated one on a simulator.
+        static let model: String = {
+            #if targetEnvironment(simulator)
+            if let m = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] { return m }
+            #endif
+            var u = utsname()
+            uname(&u)
+            return withUnsafeBytes(of: &u.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }()
     }
 
     private static var window: Window?
+    /// A window without a root view controller isn't resized when its scene turns or resizes, so
+    /// the pill follows the scene's geometry itself.
+    private static var geometry: NSKeyValueObservation?
     private static let capsule = UIView()
     private static let clip = UIView()
     private static let label = UILabel()
     private static let ring = Ring()
     private static let badge = Badge()
+    /// The glass the pill comes and goes by: a stand-in over the island and the droplet, in one
+    /// container so the two merge while they touch. Shown only while the pill comes or goes.
+    private static let glass = UIVisualEffectView(effect: nil)
+    private static let anchor = UIVisualEffectView(effect: nil)
+    private static let drop = UIVisualEffectView(effect: nil)
+    /// Bumped by every emerge, reabsorb and hide, so an earlier one's end leaves a later one's glass alone.
+    private static var glassRun = 0
     /// Bumped by every `show`, so a timer from an earlier pill leaves a later one alone.
     private static var generation = 0
     /// Bumped by every state change and by a hide, so the second half of an earlier change (the new
@@ -1076,9 +1189,14 @@ func liveswapBundleUUIDs() -> [String] {
             setStroke(pill, animated: false)
             setContent(pill, still: still)
             place(window, width: width(of: pill.line))
-            appear(window, still: still)
-            // A patch takes the working pill down at once, so the check usually arrives this way.
-            if !still { land(pill.state, settled: Motion.appear) }
+            if #available(iOS 26, *), !still {
+                emerge(window)
+                land(pill.state, settled: Motion.warm + Motion.emerge)
+            } else {
+                appear(window, still: still)
+                // A patch takes the working pill down at once, so the check usually arrives this way.
+                if !still { land(pill.state, settled: Motion.appear) }
+            }
         } else if changed {
             change(to: pill, still: still)
         }
@@ -1105,10 +1223,99 @@ func liveswapBundleUUIDs() -> [String] {
         changes += 1
         shownState = nil
         shownLine = nil
+        glassRun += 1
         guard let window, !window.isHidden else { return }
-        for l in [capsule.layer, label.layer, ring.layer, badge.layer, badge.mark] { l.removeAllAnimations() }
+        for l in [capsule.layer, label.layer, ring.layer, badge.layer, badge.mark, drop.layer, anchor.layer] {
+            l.removeAllAnimations()
+        }
+        glass.isHidden = true
         window.isHidden = true
         CATransaction.flush()
+    }
+
+    /// The pill comes out of the island: the droplet starts merged with the stand-in over the
+    /// island, springs down to the capsule's place, its glass stretching away from the stand-in
+    /// until the two part, and the capsule fades in over it. Without an island, the stand-in sits
+    /// just above the top edge and the droplet comes out of that.
+    @available(iOS 26, *)
+    private static func emerge(_ window: Window) {
+        glassRun += 1
+        let run = glassRun
+        capsule.layer.removeAllAnimations()
+        capsule.transform = .identity
+        capsule.alpha = 0
+        let from = source(in: window)
+        let to = capsule.frame
+        UIView.performWithoutAnimation { stage(window, anchor: from, drop: from) }
+        window.isHidden = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.warm) {
+            guard run == glassRun else { return }
+            UIView.animate(springDuration: Motion.emerge, bounce: Motion.emergeBounce) {
+                drop.frame = glass.contentView.convert(to, from: window)
+            } completion: { _ in
+                if run == glassRun { glass.isHidden = true }
+            }
+            UIView.animate(withDuration: Motion.emergeFade, delay: Motion.emergeFadeDelay, options: [.curveEaseOut]) {
+                capsule.alpha = 1
+            }
+        }
+    }
+
+    /// The pill goes back in: the capsule hands over to the droplet in its place, which goes up
+    /// into the island (or the top edge) and merges with the stand-in there.
+    @available(iOS 26, *)
+    private static func reabsorb(_ window: Window, completion: @escaping (Bool) -> Void) {
+        glassRun += 1
+        let run = glassRun
+        let from = CGRect(x: capsule.center.x - capsule.bounds.width / 2, y: capsule.center.y - capsule.bounds.height / 2,
+                          width: capsule.bounds.width, height: capsule.bounds.height)
+        let to = source(in: window)
+        UIView.performWithoutAnimation { stage(window, anchor: to, drop: from) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.warm) {
+            guard run == glassRun else { return }
+            UIView.animate(withDuration: Motion.absorbFade, delay: 0, options: [.curveEaseIn, .beginFromCurrentState]) {
+                capsule.alpha = 0
+            }
+            UIView.animate(springDuration: Motion.absorb, bounce: 0) {
+                drop.frame = glass.contentView.convert(to, from: window)
+            } completion: { finished in
+                if run == glassRun { glass.isHidden = true }
+                completion(finished)
+            }
+        }
+    }
+
+    /// Ends a coming or going at once when the window turns or resizes mid-way, since its glass
+    /// lines up with the old size: the glass goes, and the pill is left shown or gone.
+    static func dropGlass(_ window: Window) {
+        guard window === self.window, !glass.isHidden else { return }
+        glassRun += 1
+        for l in [capsule.layer, drop.layer, anchor.layer] { l.removeAllAnimations() }
+        glass.isHidden = true
+        if shownState != nil {
+            capsule.alpha = 1
+        } else {
+            capsule.alpha = 0
+            window.isHidden = true
+        }
+    }
+
+    /// Puts the glass over the window, reaching above its top edge for a stand-in there, with the
+    /// stand-in at `anchor` and the droplet at `drop`, both in the window's coordinates.
+    private static func stage(_ window: Window, anchor a: CGRect, drop d: CGRect) {
+        glass.frame = window.bounds.inset(by: UIEdgeInsets(top: -2 * height, left: 0, bottom: 0, right: 0))
+        anchor.frame = glass.contentView.convert(a, from: window)
+        drop.frame = glass.contentView.convert(d, from: window)
+        glass.isHidden = false
+    }
+
+    /// What the droplet comes out of and goes back into: the island when the pill lines up with
+    /// one, else a capsule just above the window's top edge, centred. Glass draws its rim and
+    /// shadow up to about 10 pt past its frame, so the capsule sits 12 pt higher to keep them off screen.
+    private static func source(in window: Window) -> CGRect {
+        if let island = Island.rect(in: window) { return island }
+        let w = 3 * height
+        return CGRect(x: ((window.bounds.width - w) / 2).rounded(), y: -height - 12, width: w, height: height)
     }
 
     private static func appear(_ window: Window, still: Bool) {
@@ -1132,7 +1339,9 @@ func liveswapBundleUUIDs() -> [String] {
         shownState = nil
         shownLine = nil
         let done: (Bool) -> Void = { _ in if shown == generation { window?.isHidden = true } }
-        if UIAccessibility.isReduceMotionEnabled {
+        if #available(iOS 26, *), !UIAccessibility.isReduceMotionEnabled, let window {
+            reabsorb(window, completion: done)
+        } else if UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: Motion.crossFade, animations: { capsule.alpha = 0 }, completion: done)
         } else {
             UIView.animate(withDuration: Motion.disappear, delay: 0, options: [.curveEaseIn, .beginFromCurrentState],
@@ -1295,11 +1504,31 @@ func liveswapBundleUUIDs() -> [String] {
         label.textColor = Look.text
         label.lineBreakMode = .byTruncatingTail
         label.contentMode = .left
+        if #available(iOS 26, *) {
+            let container = UIGlassContainerEffect()
+            container.spacing = Look.glassSpacing
+            glass.effect = container
+            for v in [anchor, drop] {
+                let effect = UIGlassEffect(style: .regular)
+                effect.tintColor = Look.glassTint
+                v.effect = effect
+                v.cornerConfiguration = .capsule()
+                glass.contentView.addSubview(v)
+            }
+            glass.isHidden = true
+            window.addSubview(glass)
+        }
         window.addSubview(capsule)
         capsule.addSubview(clip)
         for v in [ring, badge, label] as [UIView] { clip.addSubview(v) }
         window.isHidden = true
         LiveswapPillView.window = window
+        geometry = scene.observe(\.effectiveGeometry) { scene, _ in
+            DispatchQueue.main.async {
+                guard let window = LiveswapPillView.window, window.windowScene === scene else { return }
+                window.frame = scene.coordinateSpace.bounds
+            }
+        }
         return window
     }
 
@@ -1313,16 +1542,20 @@ func liveswapBundleUUIDs() -> [String] {
         return min(ceil(2 * Look.padX + Look.icon + Look.gap + text), screen - 2 * Look.margin)
     }
 
-    /// Puts the capsule centred just under the status bar or the island.
+    /// Sizes the window to the scene and puts the capsule, `width` wide, at the top centre.
     private static func place(_ window: Window, width: CGFloat) {
         guard let scene = window.windowScene else { return }
-        let bounds = scene.coordinateSpace.bounds
-        let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
-        // A band across the top, with room around the capsule for its shadow and its pop.
-        window.frame = CGRect(x: 0, y: top + Look.top - 4, width: bounds.width, height: height + 12)
+        window.frame = scene.coordinateSpace.bounds
         capsule.bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        capsule.center = CGPoint(x: (bounds.width / 2).rounded(), y: 4 + height / 2)
         resize(width)
+        center(window)
+    }
+
+    /// Centres the capsule just under the status bar or the island.
+    static func center(_ window: Window) {
+        guard window === self.window, let scene = window.windowScene else { return }
+        let top = scene.windows.first { $0 !== window && !$0.isHidden }?.safeAreaInsets.top ?? 20
+        capsule.center = CGPoint(x: (window.bounds.width / 2).rounded(), y: top + Look.top + height / 2)
     }
 
     /// Sets the capsule's width, keeping its centre, and lays its frame and icon out for it. The
