@@ -95,8 +95,9 @@ final class Poller {
                 if (r.code != 200) throw new IOException("GET /next answered " + r.code);
                 String notice = r.text();
                 if (pill != null) {
-                    // The pill comes first: a patch notice carries pill null, and the pill must be
-                    // off the screen before the patch lands and liveswap starts taking screenshots.
+                    // The pill comes first. An older liveswap sends a patch notice with pill null, so the
+                    // pill is off the screen before its screenshots; one that reads pillStays keeps the
+                    // working pill up and leaves its area out of them.
                     Pill.Reply pr = Pill.read(notice);
                     if (pr != null) {
                         pillSeq = pr.seq;
