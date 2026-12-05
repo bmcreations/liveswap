@@ -524,6 +524,21 @@ patch still takes the pill down at once, with no animation. With Reduce Motion o
 duration scale 0 on Android, the ring stands still, the width snaps and a change is a short
 cross-fade on iOS or immediate on Android, where the pill also comes and goes with no dot.
 
+On iOS 26 and later, with Reduce Motion off, the pill comes out of the Dynamic Island instead, like
+a drop of black ink: a droplet bulges from the island's lower edge, stretches into a neck that
+pinches off, falls to the pill's place and spreads to the pill's width, and the capsule fades in
+over it. Going, the capsule fades out over the droplet, which narrows to a drop and rises back into
+the island, necking into it as it nears. The droplet and a glass stand-in over the island share one
+glass container, so the neck is the glass merging while the two are close; the glass shows only
+while the pill comes or goes. Apple doesn't publish
+the island's frame, so the loader keeps a table of it per model (14 Pro to 18 Pro Max, and the
+Air), measured from UIKit's own record of the sensor housing; a model missing from the table uses
+that record when it is shaped like an island. Where the pill has no island to line up with (a notch
+or no cutout, iPad, landscape, a window smaller than the screen), the droplet comes out of the top
+edge, centred. A turn or resize in the middle of either ends it at once, and a shown pill moves to
+the new top centre. Below iOS 26 the pill springs in as above, and with Reduce Motion it fades in
+place.
+
 On a phone in hand, a done pill plays the success haptic and an error the error one: iOS's
 `UINotificationFeedbackGenerator`, and Android's `CONFIRM` or `REJECT` (`VIRTUAL_KEY` or
 `LONG_PRESS` below API 30). At most one a second, none while working, and the system's haptics
