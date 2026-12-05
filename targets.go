@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -17,7 +18,8 @@ import (
 // launch and an apply to either builds for its own app.
 //
 // The entry for target "" holds a launch loupe sent without a target, and the loaders that name
-// neither a launch nor a target when no launch has one. All fields are under Server.mu.
+// neither a launch nor a target when no launch has one. All fields but pillWriting are under
+// Server.mu.
 type targetLaunch struct {
 	target string
 	rec    launchRecord // the last /launch-spec request for this target; Package "" before one
@@ -46,6 +48,15 @@ type targetLaunch struct {
 	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends
 	watchTarget string             // the target whose transaction the watcher follows
 	watchStop   context.CancelFunc // stops that watcher
+
+	pillWrote   pillWrite  // the last pill.json written to a phone (writePill)
+	pillWriting sync.Mutex // held while a pill.json is being written, so writes go one at a time
+}
+
+// pillWrite is the launch and pillSeq a pill.json was written for.
+type pillWrite struct {
+	launch string
+	seq    int64
 }
 
 func newTargetLaunch(target string) *targetLaunch {
@@ -189,7 +200,7 @@ func (s *Server) targetStatus(target string) (attached, pill bool) {
 	if target == "" || e == nil || !e.launched() {
 		return false, false
 	}
-	return true, e.inAppPill && e.flagsCurrent() && e.rec.Platform != "ios-device"
+	return true, e.inAppPill && e.flagsCurrent()
 }
 
 // staleLoader says why an app polling /next or posting /report is not one liveswap launched, or "".

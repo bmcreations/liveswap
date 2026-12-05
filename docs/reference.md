@@ -103,7 +103,7 @@ go build
 | `-rebuild-fallback` | true, or false when `LIVESWAP_REBUILD_FALLBACK=0` | Build, install and relaunch the app when the builder refuses an edit; see "[Rebuild fallback](#rebuild-fallback)" |
 | `-rebuild-timeout` | 20m | The fallback's full build |
 | `-relaunch-timeout` | 2m | Wait for the relaunched app's first report |
-| `-ios-device` | true, or false when `LIVESWAP_IOS_DEVICE=0` | Load liveswap into launches on a physical iPhone. Patches and reports go through a folder in the app's container, by loupe's `/api/app-file`. Off, liveswap declines those launches |
+| `-ios-device` | true, or false when `LIVESWAP_IOS_DEVICE=0` | Load liveswap into launches on a physical iPhone. Patches, the pill and reports go through a folder in the app's container, by loupe's `/api/app-file`. Off, liveswap declines those launches |
 | `-revyl` | true, or false when `LIVESWAP_REVYL=0` | Open the tunnel listener and load liveswap into launches on a Revyl iOS simulator (`revyl-ios`). Off, liveswap opens no second listener and declines those launches |
 | `-device-poll` | 250ms | How often to read a phone app's reports file while a report is due |
 
@@ -467,9 +467,9 @@ over liveswap's. No token. Always 200:
 | `pill` | The app from that launch said in its start report that it draws the [edit pill](#the-edit-pill) |
 
 `pill` is false until the app's loader or runtime sends its start report after a launch, and stays
-false for a loader from before the pill, which doesn't say. It is false on a physical iPhone, whose
-loader reads patches from a folder and draws no pill, and on Android before 10 (API 29), where the
-runtime doesn't draw it. A relaunch through loupe that finds the Android runtime already attached
+false for a loader from before the pill, which doesn't say. On a physical iPhone the loader reads
+the pill from `pill.json` in its folder, and a loader from before that says false. It is false on
+Android before 10 (API 29), where the runtime doesn't draw it. A relaunch through loupe that finds the Android runtime already attached
 keeps the running app's answer. A target liveswap has no launch for, or no `target`, answers
 `attached` and `pill` false.
 
