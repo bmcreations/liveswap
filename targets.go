@@ -46,6 +46,8 @@ type targetLaunch struct {
 	pill        map[string]any     // what the loader should show; nil for none
 	pillSeq     int64              // advanced each time what /next sends as the pill changes
 	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends
+	pillStays   bool               // the loader keeps the pill up while a change lands and reports its area; never held
+	pillArea    pillArea           // where that pill has been, which settle and the compare leave out
 	watchTarget string             // the target whose transaction the watcher follows
 	watchStop   context.CancelFunc // stops that watcher
 

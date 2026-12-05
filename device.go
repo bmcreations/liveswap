@@ -123,8 +123,8 @@ func (s *Server) pushPatch(ctx context.Context, st *targetLaunch, notice map[str
 	if err != nil {
 		return err
 	}
-	// The pill is held by now: the cleared pill goes first, so the loader takes it down before the
-	// patch lands, as a /next reply carrying the notice would.
+	// The pill goes first, as in a /next reply carrying the notice. For an older loader it is held
+	// by now, so this is the cleared pill, and the loader takes it down before the patch lands.
 	if err := s.writePill(ctx, st, from); err != nil {
 		log.Printf("liveswap: %v", err)
 	}

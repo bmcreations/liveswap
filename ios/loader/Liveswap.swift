@@ -143,6 +143,8 @@ enum Liveswap {
         var loaded: [String: String] = [:]
         /// The types whose views read their redraw token (`LiveswapRedraw.live`).
         var live: Set<String> = []
+        /// The pill's area last reported, so the same one isn't sent again.
+        private var pillAreaSent: [Int]?
 
         init(_ source: Source) {
             self.source = source
@@ -164,7 +166,7 @@ enum Liveswap {
             // pill: this loader draws liveswap's pill, from /next or, on a physical iPhone, from the
             // folder's pill.json. loupe reads it from /status to leave its own off.
             await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true,
-                          "uuids": liveswapBundleUUIDs(), "pill": true])
+                          "uuids": liveswapBundleUUIDs(), "pill": true, "pillStays": true])
             // Start from the server's counter, as the Android client does:
             // /next?after=0 answers the last notice at once, which would put a
             // patch published before this launch over a freshly built app.
@@ -187,12 +189,14 @@ enum Liveswap {
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 204 { continue }
                 let notice = status == 200 ? (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] : nil
-                // The pill comes first: a patch notice carries pill null, and the pill must be off the
-                // screen before the patch lands and liveswap starts taking screenshots.
+                // The pill comes first. It stays up while a patch lands: liveswap leaves its area out
+                // of the screenshots it compares (pillStays). An older liveswap sends pill null with
+                // a patch, so the pill is off the screen before it lands.
                 let pill = notice.flatMap(LiveswapPill.read)
                 if let pill {
                     pillSeq = pill.seq
                     await LiveswapPillView.show(pill.pill)
+                    await reportPillArea()
                 }
                 guard let notice, let next = notice["seq"] as? Int else {
                     if pill != nil { continue }  // only the pill changed
@@ -229,14 +233,14 @@ enum Liveswap {
             var seq = 0, seen = "", arriving = false
             var pillSeq = 0, pillSeen = ""
             while true {
-                // The pill first, as over HTTP: liveswap writes the cleared pill before a patch's
-                // notice, so it is off the screen before the patch lands.
+                // The pill first, as over HTTP.
                 let pillNow = stamp(pillFile)
                 if pillNow != pillSeen {
                     pillSeen = pillNow
                     if let p = LiveswapFolder.pill(try? Data(contentsOf: pillFile), launch: launch, after: pillSeq) {
                         pillSeq = p.seq
                         await LiveswapPillView.show(p.pill)
+                        await reportPillArea()
                     }
                 }
                 let now = stamp(notice)
@@ -249,8 +253,6 @@ enum Liveswap {
                     case .apply(let n):
                         arriving = false
                         seq = n["seq"] as! Int
-                        // In case the cleared pill has not reached the phone yet.
-                        await LiveswapPillView.show(nil)
                         await apply(n["name"] as! String, seq: seq, notice: n)
                         continue
                     }
@@ -366,6 +368,10 @@ enum Liveswap {
             if let uikit { fields["uikit"] = uikit }
             if let full { fields["fullBecause"] = full }
             fields["tokenReads"] = ["layout": refreshed.reads.layout, "flush": refreshed.reads.flush]
+            if let area = await MainActor.run(body: { LiveswapPillView.area() }) {
+                fields["pillRect"] = area.rect
+                fields["pillScreen"] = area.screen
+            }
             await report(fields)
             // Reads that came after the refresh returned: a body SwiftUI ran later than the commit above.
             if tokens != nil {
@@ -383,6 +389,15 @@ enum Liveswap {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: patches.path)) ?? [] where f != kept.lastPathComponent {
                 try? FileManager.default.removeItem(at: patches.appendingPathComponent(f))
             }
+        }
+
+        /// Tells liveswap where the pill is when it shows or changes, so the screenshots it compares
+        /// while a change lands leave that area out (pillStays).
+        private func reportPillArea() async {
+            guard let area = await MainActor.run(body: { LiveswapPillView.area() }), area.rect + area.screen != pillAreaSent
+            else { return }
+            pillAreaSent = area.rect + area.screen
+            await report(["event": "pill", "rect": area.rect, "screen": area.screen])
         }
 
         private func report(_ fields: [String: Any]) async {
@@ -1195,9 +1210,10 @@ func liveswapBundleUUIDs() -> [String] {
     private static var shownLine: String?
     private static var lastHaptic = -CFTimeInterval.infinity
 
-    /// Shows `pill`, or hides the pill when it is nil. A nil comes with a patch notice: the pill
-    /// goes at once, with no animation, and the frame without it is committed before this returns,
-    /// so the screenshots liveswap takes after the patch never show it.
+    /// Shows `pill`, or hides the pill when it is nil. An older liveswap sends a nil with a patch
+    /// notice: the pill goes at once, with no animation, and the frame without it is committed
+    /// before this returns, so the screenshots liveswap takes after the patch never show it. A
+    /// liveswap that knows pillStays leaves the pill up and leaves `area()` out of its screenshots.
     static func show(_ pill: LiveswapPill?) {
         generation += 1
         guard let pill else {
@@ -1587,6 +1603,30 @@ func liveswapBundleUUIDs() -> [String] {
             }
         }
         return window
+    }
+
+    /// Everything the pill can cover while it is up, in the screen's pixels, portrait: from the top
+    /// edge down past the resting capsule's shadow, and across the capsule and the island the droplet
+    /// comes out of, with room for the droplet's spring. `screen` is the screen's size in the same
+    /// pixels, so liveswap can scale the rect to its screenshot. Nil while the pill is hidden.
+    static func area() -> (rect: [Int], screen: [Int])? {
+        guard let window, !window.isHidden, shownState != nil, let screen = window.windowScene?.screen else { return nil }
+        // The capsule's resting frame: its transform is mid-animation now and then.
+        let c = CGRect(x: capsule.center.x - capsule.bounds.width / 2, y: capsule.center.y - capsule.bounds.height / 2,
+                       width: capsule.bounds.width, height: capsule.bounds.height)
+        let s = source(in: window)
+        let slack: CGFloat = 12  // glass draws its rim and shadow up to about 10 pt past its frame
+        let left = min(c.minX, s.minX) - slack, right = max(c.maxX, s.maxX) + slack
+        let bottom = c.maxY + Look.shadowY + Look.shadowBlur + slack
+        let r = window.convert(CGRect(x: left, y: 0, width: right - left, height: bottom),
+                               to: screen.fixedCoordinateSpace)
+        let fixed = screen.fixedCoordinateSpace.bounds
+        let scale = screen.nativeBounds.width / fixed.width
+        let px = r.intersection(fixed)
+        guard !px.isNull else { return nil }
+        let rect = [Int((px.minX * scale).rounded(.down)), Int((px.minY * scale).rounded(.down)),
+                    Int((px.width * scale).rounded(.up)), Int((px.height * scale).rounded(.up))]
+        return (rect, [Int(screen.nativeBounds.width), Int(screen.nativeBounds.height)])
     }
 
     /// The capsule's height: the text's line or the icon, whichever is taller, and the padding.

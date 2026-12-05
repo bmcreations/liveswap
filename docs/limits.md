@@ -50,6 +50,14 @@
   loupe's `/api/app-file`, so each change reaches the phone one write later (0.15 to 0.5 s), and a
   working pill's lease refresh is a write too. A loader from before this says `pill:false`, and
   loupe keeps drawing its own pill over it.
+- The pill stays up through a hot swap on iOS only. That has run on one physical iPhone (iOS
+  27.2.1), where it was recorded, and on one simulator (iPhone 18 Pro), where only the `/apply`
+  answers were checked. Android still takes it down while a patch lands. A rebuild or bootstrap
+  relaunches the app, so the pill goes with the old process and comes back in the new one; that
+  path has run once on the simulator and answered with `pillArea`, but nobody watched the pill
+  through it.
+- While the pill stays up, `changed` ignores pixels that move by 4 levels or less, so an edit that
+  only shifts a colour that little reads as unchanged.
 - On a Revyl simulator the pill hasn't been tried.
 - The island emerge (iOS 26+) has run only on simulators: 17, 17 Pro, 17e, Air, 18 Pro and an
   iPad Pro 11-inch (M5). Its island table was measured on simulators, so a real island

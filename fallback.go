@@ -244,6 +244,8 @@ func (s *Server) fullBuild(st *targetLaunch, target string, from http.Header, wh
 	s.setRebuildPending(st, true)
 
 	// The relaunched app polls /next at once; it shows no pill until the apply has its screenshot.
+	// A pillStays loader shows it again at once, and the shots leave its area out: the pill can't
+	// stay up through the relaunch, as it goes with the old process.
 	s.holdPill(st, true)
 	t = time.Now()
 	err = s.loupe.install(ctx, target, l.Platform, file, from)
