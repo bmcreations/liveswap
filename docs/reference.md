@@ -514,13 +514,15 @@ later. There it is marked not important for accessibility and not visible to the
 uiautomator's tree dumps ask for views that aren't important, but both skip one that isn't visible.
 A Revyl build links the same loader.
 
-Its look is the Lens design: the same dark capsule over light and dark apps. It springs in from a
-little lower and smaller and eases out. A state change keeps the same capsule: its width moves to
+Its look is the Lens design: the same dark capsule over light and dark apps. On iOS it springs in
+from a little lower and smaller and eases out. On Android a small dark dot springs up where the
+pill's middle will be and opens sideways into the capsule, then the icon and text fade in; going, the
+text fades, the capsule closes back to the dot and the dot shrinks away. A state change keeps the same capsule: its width moves to
 fit the new text, the old text fades out before the new one fades in with its icon, and the outline
 fades to the new colour. The check draws on and the capsule pops; an error nudges it up twice. A
 patch still takes the pill down at once, with no animation. With Reduce Motion on iOS, or animator
 duration scale 0 on Android, the ring stands still, the width snaps and a change is a short
-cross-fade on iOS or immediate on Android.
+cross-fade on iOS or immediate on Android, where the pill also comes and goes with no dot.
 
 On a phone in hand, a done pill plays the success haptic and an error the error one: iOS's
 `UINotificationFeedbackGenerator`, and Android's `CONFIRM` or `REJECT` (`VIRTUAL_KEY` or
