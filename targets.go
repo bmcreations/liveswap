@@ -282,6 +282,7 @@ type savedTarget struct {
 	Tokens    bool     `json:"tokens,omitempty"`
 	UUIDs     []string `json:"uuids,omitempty"`
 	InAppPill bool     `json:"inAppPill,omitempty"`
+	PillStays bool     `json:"pillStays,omitempty"`
 	PillSeq   int64    `json:"pillSeq,omitempty"`
 }
 
@@ -305,6 +306,7 @@ func (s *Server) saveLaunchesLocked() {
 		if e.flagsCurrent() {
 			// A new launch's process has said nothing yet: its flags aren't the last one's.
 			t.WeakCheck, t.Tokens, t.UUIDs, t.InAppPill = e.weakCheck, e.tokens, slices.Clone(e.uuids), e.inAppPill
+			t.PillStays = e.pillStays
 		}
 		out.Launches = append(out.Launches, t)
 	}
@@ -330,10 +332,11 @@ func (s *Server) loadLaunches() {
 			e := s.entryLocked(l.Target)
 			e.rec, e.id = l.launchRecord, l.Launch
 			e.weakCheck, e.tokens, e.uuids, e.inAppPill = l.WeakCheck, l.Tokens, l.UUIDs, l.InAppPill
+			e.pillStays = l.PillStays
 			if l.PillSeq > e.pillSeq {
 				e.pillSeq = l.PillSeq
 			}
-			if l.WeakCheck || l.Tokens || len(l.UUIDs) > 0 || l.InAppPill {
+			if l.WeakCheck || l.Tokens || len(l.UUIDs) > 0 || l.InAppPill || l.PillStays {
 				e.flagsFrom = l.Launch
 			}
 		}
