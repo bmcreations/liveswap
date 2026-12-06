@@ -274,8 +274,9 @@ func noticeSeq(n map[string]any) int64 {
 // handleNext answers the first notice past after, holding up to 30 s for one. A loader that draws
 // the edit pill sends pill=<the pillSeq it last got> (0 at first). Every answer to it carries
 // "pill" (an object, or null for none) and "pillSeq": merged into a new notice, or alone with no
-// "seq" when only the pill changed. The loader takes the pill first, so with a patch, which
-// always comes with a null pill, the pill is gone before the patch is applied and reported.
+// "seq" when only the pill changed. The loader takes the pill first. For a loader that doesn't say
+// pillStays a patch always comes with a null pill (holdPill), so the pill is gone before the patch
+// is applied and reported; one that says it keeps the pill up and reports its area.
 func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	launch, target := r.URL.Query().Get("launch"), r.URL.Query().Get("target")
@@ -456,6 +457,8 @@ func (s *Server) ingestReport(st *targetLaunch, rec map[string]any) {
 	if ev == "baseline" || ev == "attach" {
 		// pill: this loader draws liveswap's in-app pill. A loader from before it says nothing.
 		st.inAppPill = rec["pill"] == true
+		// pillStays: this loader keeps the pill up while a change lands (holdPill).
+		st.pillStays = rec["pillStays"] == true
 		st.flagsFrom = st.id
 		s.saveLaunchesLocked()
 	}
@@ -466,7 +469,13 @@ func (s *Server) ingestReport(st *targetLaunch, rec map[string]any) {
 		default:
 		}
 	}
+	if ev == "pill" {
+		st.pillArea.add(rec["rect"], rec["screen"])
+	}
 	if ev == "patch" {
+		if rec["pillRect"] != nil {
+			st.pillArea.add(rec["pillRect"], rec["pillScreen"])
+		}
 		seq := noticeSeq(rec)
 		// Recorded here, not in /apply, so a report that lands after its apply gave up still counts.
 		if ok, _ := rec["ok"].(bool); ok && seq > st.applied {

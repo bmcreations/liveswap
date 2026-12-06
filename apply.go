@@ -234,8 +234,11 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		// and an app that cannot tell.
 		// The tree is read after, so it describes the settled screen.
 		sh := s.settle(target, r.Header)
-		// The screen is read; the pill may come back, now as the closed transaction's check. The
-		// tree read below leaves it out, as it is no accessibility element.
+		// The area the shots leave out, read once so the compare and the answer agree.
+		mask := s.pillMask(st)
+		// The screen is read; the pill turns to the closed transaction's check (or comes back as
+		// it, from an older loader). The tree read below leaves it out, as it is no accessibility
+		// element.
 		if sh.err == nil {
 			tx.close("done", doneDetail(resp, time.Since(start)))
 		}
@@ -262,7 +265,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 				compared <- cmp{ms: time.Since(t).Milliseconds()}
 				return
 			}
-			c, ok := pixelsChanged(b.b, sh.b)
+			c, ok := pixelsChanged(b.b, sh.b, mask)
 			compared <- cmp{c, ok, time.Since(t).Milliseconds()}
 		}()
 		uiStart := time.Now()
@@ -277,6 +280,10 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 			resp["beforeLate"] = true
 		}
 		resp["compareMs"] = c.ms
+		// changed and settle leave the pill's area out: a change only under it reads as none.
+		if a := mask.answer(); a != nil {
+			resp["pillArea"] = a
+		}
 		var errs []string
 		if sh.err != nil {
 			errs = append(errs, "screenshot: "+sh.err.Error())
@@ -399,8 +406,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		reports, done := s.expectReport(a.seq)
 		defer done()
 		br.notice["seq"] = float64(a.seq)
-		// The loader takes the pill down before it applies the patch, so its report, and the
-		// settle shots after it, come after the pill is off the screen.
+		// An older loader takes the pill down before it applies the patch, so its report, and the
+		// settle shots after it, come after the pill is off the screen. One that says pillStays
+		// keeps it up, and the shots leave its area out (holdPill does nothing for it).
 		s.holdPill(st, true)
 		s.publishTo(st, br.notice)
 		a.published = time.Now()
@@ -536,8 +544,12 @@ type settled struct {
 //
 // The quiet window compares PNG bytes: one encoder writes one picture the same way every time,
 // and an encoder change can only read as motion, which waits longer rather than settling early.
+//
+// While the loader keeps its pill up (pillStays), the pill's area is left out of every comparison,
+// so a spinning pill doesn't read as motion. That compares decoded pixels under either rule.
 func (s *Server) settle(target string, from http.Header) settled {
 	start := time.Now()
+	st := s.targetEntry(target)
 	var out settled
 	var prev []byte
 	var prevImg image.Image
@@ -555,7 +567,14 @@ func (s *Server) settle(target string, from http.Header) settled {
 			break
 		}
 		var same bool
-		if s.cfg.SettleQuiet > 0 {
+		if mask := s.pillMask(st); !mask.rect.Empty() {
+			img, err := png.Decode(bytes.NewReader(b))
+			if err != nil {
+				break
+			}
+			same = prevImg != nil && samePixelsExcept(prevImg, img, mask.in(img.Bounds()))
+			prevImg = img
+		} else if s.cfg.SettleQuiet > 0 {
 			same = prev != nil && bytes.Equal(prev, b)
 		} else {
 			img, err := png.Decode(bytes.NewReader(b))
@@ -600,9 +619,15 @@ func settleFields(sh settled) map[string]any {
 	return m
 }
 
+// pillNoise is how far, in 8-bit levels per channel, a pixel may move between the before and
+// after shots and still count as the same while the pill stays up. On a physical iPhone a no-op
+// apply moved about 150k pixels by 1 to 3 levels while the pill's window was up.
+const pillNoise = 4
+
 // pixelsChanged reports whether two screenshots differ, and false for ok when either is missing
 // or does not decode. The status bar counts: a clock that ticks between them reads as a change.
-func pixelsChanged(a, b []byte) (changed, ok bool) {
+// Pixels inside mask (pillArea, scaled to the screenshots) don't count.
+func pixelsChanged(a, b []byte, mask pillArea) (changed, ok bool) {
 	if a == nil || b == nil {
 		return false, false
 	}
@@ -620,21 +645,63 @@ func pixelsChanged(a, b []byte) (changed, ok bool) {
 	if err != nil {
 		return false, false
 	}
-	return !samePixels(ia, ib), true
+	skip := mask.in(ia.Bounds())
+	if skip.Empty() {
+		return !samePixelsExcept(ia, ib, skip), true
+	}
+	return !nearPixelsExcept(ia, ib, skip, pillNoise), true
 }
 
-// samePixels compares two decoded pictures. Two of the same kind compare their Pix rows
-// directly; otherwise each pixel's RGBA(), so an NRGBA and an RGBA of one picture match.
-func samePixels(a, b image.Image) bool {
+// nearPixelsExcept is samePixelsExcept with each 8-bit channel allowed to move by up to tol.
+func nearPixelsExcept(a, b image.Image, skip image.Rectangle, tol int) bool {
 	if a.Bounds() != b.Bounds() {
 		return false
 	}
 	r := a.Bounds()
+	near := func(p, q uint32) bool {
+		d := int(p>>8) - int(q>>8)
+		return d <= tol && d >= -tol
+	}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			if image.Pt(x, y).In(skip) {
+				continue
+			}
+			r1, g1, b1, a1 := a.At(x, y).RGBA()
+			r2, g2, b2, a2 := b.At(x, y).RGBA()
+			if !near(r1, r2) || !near(g1, g2) || !near(b1, b2) || !near(a1, a2) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// samePixels compares two decoded pictures. Two of the same kind compare their Pix rows
+// directly; otherwise each pixel's RGBA(), so an NRGBA and an RGBA of one picture match.
+func samePixels(a, b image.Image) bool { return samePixelsExcept(a, b, image.Rectangle{}) }
+
+// samePixelsExcept is samePixels with the pixels inside skip left out.
+func samePixelsExcept(a, b image.Image, skip image.Rectangle) bool {
+	if a.Bounds() != b.Bounds() {
+		return false
+	}
+	r := a.Bounds()
+	skip = skip.Intersect(r)
 	if pa, sa, oa, bpp, ok := pixRows(a); ok {
 		if pb, sb, ob, bppB, ok := pixRows(b); ok && bpp == bppB && fmt.Sprintf("%T", a) == fmt.Sprintf("%T", b) {
 			w := r.Dx() * bpp
+			// The skipped columns, in bytes from the row's start.
+			s0, s1 := (skip.Min.X-r.Min.X)*bpp, (skip.Max.X-r.Min.X)*bpp
 			for y := 0; y < r.Dy(); y++ {
-				if !bytes.Equal(pa[oa+y*sa:oa+y*sa+w], pb[ob+y*sb:ob+y*sb+w]) {
+				ra, rb := pa[oa+y*sa:oa+y*sa+w], pb[ob+y*sb:ob+y*sb+w]
+				if !skip.Empty() && y >= skip.Min.Y-r.Min.Y && y < skip.Max.Y-r.Min.Y {
+					if !bytes.Equal(ra[:s0], rb[:s0]) || !bytes.Equal(ra[s1:], rb[s1:]) {
+						return false
+					}
+					continue
+				}
+				if !bytes.Equal(ra, rb) {
 					return false
 				}
 			}
@@ -643,6 +710,9 @@ func samePixels(a, b image.Image) bool {
 	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		for x := r.Min.X; x < r.Max.X; x++ {
+			if image.Pt(x, y).In(skip) {
+				continue
+			}
 			r1, g1, b1, a1 := a.At(x, y).RGBA()
 			r2, g2, b2, a2 := b.At(x, y).RGBA()
 			if r1 != r2 || g1 != g2 || b1 != b2 || a1 != a2 {

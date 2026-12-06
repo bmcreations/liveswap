@@ -394,6 +394,7 @@ A 200 from a hot swap:
 | `screenshot.path`, `screenshot.url` | The screenshot after the screen settled; `url` is served at `/shots/` and needs the token |
 | `settle` | `stable`, `shots`, `settleMs`; with `-settle-trace`, also `timeline` |
 | `changed` | Whether the screen differs from the before-shot; absent when either shot didn't decode or the before-shot was late |
+| `pillArea` | `{"rect":[x,y,w,h],"screen":[w,h]}`, in the screen's pixels: the area the [edit pill](#the-edit-pill) may cover, left out of `settle` and `changed`. Absent when the app takes the pill down instead |
 | `beforeLate` | `true` when the before-shot returned after the patch was published, so it wasn't compared |
 | `beforeShot` | `{"from":"begin","ageMs":n}` when the before-shot came from `/begin`: `ageMs` is how long before this response it was taken. An edit that took minutes compares against a screen that may have changed since |
 | `buildMs`, `applyMs`, `uiMs`, `compareMs`, `totalMs` | Stage times; `uiMs` is the `/api/ui` read and `compareMs` the before/after pixel check |
@@ -490,9 +491,17 @@ loupe's `feat/agent-transactions`). liveswap:
   otherwise. A rebuild changes the text to "… is rebuilding the app…";
 - follows the target's transaction with one long-poll watcher, so a transaction another caller
   opens or closes shows too;
-- holds the pill back from the moment a patch is published or a relaunch starts until the settle
-  shots are in, so the settle screenshot has no pill in it. The check shows before the `ui` read,
-  which leaves it out because the pill isn't an accessibility element.
+- with the iOS loader, leaves the pill up from `/begin` until the check or the error shows, and
+  leaves the pill's area out of the settle shots and the `changed` compare. The loader says
+  `pillStays: true` in its baseline report and reports the area with each pill it shows (a
+  `pill` report with `rect` and `screen`, in the screen's pixels), and the patch report carries it
+  again as `pillRect` and `pillScreen`. `/apply` answers it as `pillArea`. While the area is left
+  out, `changed` ignores a pixel that moves by 4 levels or less per channel: on a physical iPhone
+  a no-op apply moved about 150k pixels by 1 to 3 levels while the pill was up;
+- for a loader that doesn't say `pillStays` (Android, an older iOS loader), holds the pill back
+  from the moment a patch is published or a relaunch starts until the settle shots are in, so the
+  settle screenshot has no pill in it. The check shows before the `ui` read, which leaves it out
+  because the pill isn't an accessibility element.
 
 A loupe without the route answers its `GET` or `POST` with a bare 404. liveswap logs that once and
 turns the pill off until it restarts; `/apply` is unchanged. A 404 with loupe's JSON `error` means
@@ -505,8 +514,9 @@ Every answer to such a poll carries `pill` and `pillSeq`, either inside a notice
 `accent` is a working pill's `#RRGGBB` cursor colour: the `accent` loupe puts on the transaction,
 or, from a loupe without it (before loupe #208), the same hash of the agent's name as loupe's
 `web/cursor.js`. A loader
-removes a pill when its `ttlMs` runs out. A notice always comes with `pill: null`, and the loader
-takes the pill down, waiting for the frame to commit, before it applies the patch.
+removes a pill when its `ttlMs` runs out. For a loader without `pillStays`, a notice always comes
+with `pill: null`, and the loader takes the pill down, waiting for the frame to commit, before it
+applies the patch.
 
 The pill isn't an accessibility element. On iOS it is a window above the app's that takes no
 touches; on Android it is a child of the focused activity's decor view, which needs API 29 or

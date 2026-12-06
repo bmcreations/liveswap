@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -307,10 +309,15 @@ func (s *Server) setPill(st *targetLaunch, p map[string]any) {
 }
 
 // holdPill hides st's pill from the moment a change goes to the app (a patch published, a relaunch
-// started) until the settle screenshots are taken, so they don't show it.
+// started) until the settle screenshots are taken, so they don't show it. A loader that says
+// pillStays keeps its pill up instead, from /begin to done or failed, and reports where it is, so
+// settle and the compare leave that area out (pillArea); its pill is never held.
 func (s *Server) holdPill(st *targetLaunch, on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if on && st.pillStays {
+		return
+	}
 	if st.pillHeld == on {
 		return
 	}
@@ -598,4 +605,89 @@ func agentName(agent string) string {
 		return "Liveswap"
 	}
 	return strings.ToUpper(agent[:1]) + agent[1:]
+}
+
+// pillArea is where a target's pill has been, in the screen's pixels: the union of every area its
+// loader reported (an "event":"pill" report, or a patch report's pillRect), so a working pill and
+// a wider done pill are both covered. The loader reports it portrait, with the screen's size in
+// the same pixels, so it scales to a screenshot of any size.
+type pillArea struct {
+	rect   image.Rectangle
+	screen image.Point
+}
+
+// add takes one report's rect and screen, [x, y, w, h] and [w, h]. A different screen size (another
+// device on the target, or a loader that measures differently) starts the union again.
+func (a *pillArea) add(rect, screen any) {
+	r, okR := intsOf(rect, 4)
+	sc, okS := intsOf(screen, 2)
+	if !okR || !okS || r[2] <= 0 || r[3] <= 0 || sc[0] <= 0 || sc[1] <= 0 {
+		return
+	}
+	in := image.Rect(r[0], r[1], r[0]+r[2], r[1]+r[3])
+	if p := image.Pt(sc[0], sc[1]); p != a.screen || a.rect.Empty() {
+		a.screen, a.rect = p, in
+		return
+	}
+	a.rect = a.rect.Union(in)
+}
+
+// in returns the area in a screenshot with bounds b, scaled from the screen's pixels and rounded
+// outward. A screenshot turned the other way from the screen gets none: what the loader reports
+// is portrait.
+func (a pillArea) in(b image.Rectangle) image.Rectangle {
+	if a.rect.Empty() || a.screen.X <= 0 || a.screen.Y <= 0 || b.Empty() {
+		return image.Rectangle{}
+	}
+	if (b.Dx() > b.Dy()) != (a.screen.X > a.screen.Y) {
+		return image.Rectangle{}
+	}
+	sx := float64(b.Dx()) / float64(a.screen.X)
+	sy := float64(b.Dy()) / float64(a.screen.Y)
+	r := image.Rect(
+		b.Min.X+int(math.Floor(float64(a.rect.Min.X)*sx)), b.Min.Y+int(math.Floor(float64(a.rect.Min.Y)*sy)),
+		b.Min.X+int(math.Ceil(float64(a.rect.Max.X)*sx)), b.Min.Y+int(math.Ceil(float64(a.rect.Max.Y)*sy)))
+	return r.Intersect(b)
+}
+
+// answer is the area as /apply reports it: [x, y, w, h] in the screen's pixels and that screen's
+// size, or nil for none.
+func (a pillArea) answer() map[string]any {
+	if a.rect.Empty() {
+		return nil
+	}
+	return map[string]any{
+		"rect":   []int{a.rect.Min.X, a.rect.Min.Y, a.rect.Dx(), a.rect.Dy()},
+		"screen": []int{a.screen.X, a.screen.Y},
+	}
+}
+
+// intsOf reads a JSON array of n numbers.
+func intsOf(v any, n int) ([]int, bool) {
+	xs, ok := v.([]any)
+	if !ok || len(xs) != n {
+		return nil, false
+	}
+	out := make([]int, n)
+	for i, x := range xs {
+		f, ok := x.(float64)
+		if !ok || f != math.Trunc(f) || math.Abs(f) > 1e6 {
+			return nil, false
+		}
+		out[i] = int(f)
+	}
+	return out, true
+}
+
+// pillMask is st's pill area while its loader keeps the pill up, for settle and the compare.
+func (s *Server) pillMask(st *targetLaunch) pillArea {
+	if st == nil {
+		return pillArea{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !st.pillStays {
+		return pillArea{}
+	}
+	return st.pillArea
 }
