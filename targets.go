@@ -45,7 +45,7 @@ type targetLaunch struct {
 
 	pill        map[string]any     // what the loader should show; nil for none
 	txPill      map[string]any     // the pill for the target's transaction (pillFor); nil for none
-	flagPill    map[string]any     // "Sent to <Agent>" for the newest flag sent to an agent; nil for none
+	flagPill    map[string]any     // "Sending to <Agent>…" for the newest flag sent to an agent; nil for none
 	flagShown   uint64             // the newest flag id flagPill has shown, so a later revision of it shows nothing
 	pillSeq     int64              // advanced each time what /next sends as the pill changes
 	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends

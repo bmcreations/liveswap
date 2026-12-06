@@ -300,7 +300,7 @@ func (s *Server) setPill(st *targetLaunch, p map[string]any) {
 	defer s.mu.Unlock()
 	st.txPill = p
 	if p != nil && p["state"] == "working" {
-		// The agent has started on the flag: its pill takes the place of "Sent to <Agent>".
+		// The agent has started on the flag: its pill takes the place of "Sending to <Agent>…".
 		st.flagPill = nil
 	}
 	s.showPillLocked(st)
