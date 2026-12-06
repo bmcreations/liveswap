@@ -13,7 +13,7 @@ import (
 )
 
 // The flag pill: when the person flags the app's screen to an agent in loupe, the app's own pill
-// says "Sent to Claude" once loupe has captured the screen, and turns into "Claude is making
+// says "Sending to Claude…" once loupe has captured the screen, and turns into "Claude is making
 // changes…" when the agent opens its transaction. Before the capture lands the app shows nothing,
 // so the screenshot the agent gets has no pill on it. A loader that does not keep its pill up
 // (pillStays) gets no flag pill: its settle and compare don't leave the pill's area out.
@@ -22,7 +22,7 @@ const (
 	flagsPath = "/api/flags"
 	// flagsWait is the flag watcher's long poll, inside loupe's 30 s cap.
 	flagsWait = 25 * time.Second
-	// flagSentMs is how long "Sent to <Agent>" stays up when the agent does not start an edit.
+	// flagSentMs is how long "Sending to <Agent>…" stays up when the agent does not start an edit.
 	flagSentMs = 60000
 )
 
@@ -102,9 +102,9 @@ func flagPillFor(f flagRecord, now int64) map[string]any {
 	if r == nil || (r.Agent == "" && r.Session == "") {
 		return nil
 	}
-	text := "Sent"
+	text := "Sending…"
 	if r.Agent != "" {
-		text = "Sent to " + agentName(r.Agent)
+		text = "Sending to " + agentName(r.Agent) + "…"
 	}
 	return map[string]any{"id": fmt.Sprintf("flag-%d", f.ID), "state": "working", "text": text,
 		"expiresAt": now + flagSentMs, "accent": agentAccent(r.Agent)}

@@ -53,7 +53,7 @@ func flagPolls(ff *fakeFlags) int {
 	return len(ff.headers)
 }
 
-// A flag to an agent shows nothing while loupe captures its screen, then "Sent to Claude", which
+// A flag to an agent shows nothing while loupe captures its screen, then "Sending to Claude…", which
 // the agent's transaction replaces in the same pill. A later revision of the flag shows nothing.
 func TestFlagPillSentThenWorking(t *testing.T) {
 	g, ftx, ff, have := flagRig(t, true)
@@ -71,7 +71,7 @@ func TestFlagPillSentThenWorking(t *testing.T) {
 	f.Start.Pending = false
 	ff.put(f)
 	p, have := pillUntil(t, g, have, "sent", func(p map[string]any) bool { return p != nil })
-	if p["id"] != "flag-2" || p["state"] != "working" || p["text"] != "Sent to Claude" || p["accent"] != agentAccent("claude") {
+	if p["id"] != "flag-2" || p["state"] != "working" || p["text"] != "Sending to Claude…" || p["accent"] != agentAccent("claude") {
 		t.Fatalf("sent pill %v", p)
 	}
 	if ttl := p["ttlMs"].(float64); ttl <= 0 || ttl > flagSentMs {
@@ -87,11 +87,11 @@ func TestFlagPillSentThenWorking(t *testing.T) {
 	ftx.del("claude", "s1", "done", "0.4 s")
 	_, have = pillUntil(t, g, have, "done", func(p map[string]any) bool { return p != nil && p["state"] == "done" })
 
-	// The agent reads the flag: loupe revises it, and the pill must not say "Sent" again.
+	// The agent reads the flag: loupe revises it, and the pill must not say "Sending" again.
 	n = flagPolls(ff)
 	ff.put(f)
 	waitFlagPolls(t, ff, n+1)
-	if p := pillNow(g); p != nil && strings.HasPrefix(p["text"].(string), "Sent") {
+	if p := pillNow(g); p != nil && strings.HasPrefix(p["text"].(string), "Sending") {
 		t.Fatalf("a revised flag showed again: %v", p)
 	}
 
@@ -115,7 +115,7 @@ func TestFlagPillSkips(t *testing.T) {
 		}
 		return p != nil
 	})
-	if p["text"] != "Sent to Codex" {
+	if p["text"] != "Sending to Codex…" {
 		t.Fatalf("pill %v", p)
 	}
 }
