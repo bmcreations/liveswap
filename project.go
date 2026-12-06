@@ -126,10 +126,9 @@ func (s *Server) useProject(st *targetLaunch, r *http.Request) (*project, *resol
 	case "android":
 		p, rerr = s.resolveAndroid(dir, l.Package)
 	case "ios-simulator", "ios-device", "revyl-ios":
-		// A Revyl simulator runs a simulator build: sdkFor gives iphonesimulator.
 		p, rerr = s.resolveIOS(dir, l)
 	default:
-		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the app on this target was launched on platform %q; liveswap builds for an iOS simulator, a physical iPhone, a Revyl iOS simulator or Android", l.Platform), nil}
+		rerr = &resolveError{409, "unsupportedPlatform", fmt.Sprintf("the app on this target was launched on platform %q; liveswap builds for %s", l.Platform, platformList()), nil}
 	}
 	if rerr != nil {
 		if rerr.extra == nil {
