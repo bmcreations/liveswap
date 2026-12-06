@@ -138,12 +138,21 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mu.Lock()
 	s.loadLaunches()
 	var phones []*targetLaunch
+	iosApp := false
 	for _, e := range s.launches {
 		if e.rec.Platform == "ios-device" {
 			phones = append(phones, e)
 		}
+		if platformSDK(e.rec.Platform) != "" {
+			iosApp = true
+		}
 	}
 	s.mu.Unlock()
+	// An iOS app launched before a restart sends no new launch, which is what warms the thunk
+	// otherwise, so its first apply after an upgrade would wait minutes for the build.
+	if iosApp {
+		s.warmIOS()
+	}
 	if cfg.IOSDevice {
 		for _, e := range phones {
 			s.startReportPump(e)
