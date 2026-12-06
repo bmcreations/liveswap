@@ -325,6 +325,33 @@ func TestRelaunchOnTheSameTargetGetsANewID(t *testing.T) {
 	}
 }
 
+// A restarted liveswap still draws the flag pill for an app whose loader said pillStays: the app
+// sends no new baseline after the restart, so the flag is lost unless launches.json keeps it.
+func TestPillStaysSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.newLaunch("sim:A")
+	s.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.a"})
+	s.mu.Lock()
+	st := s.launches["sim:A"]
+	s.mu.Unlock()
+	s.ingestReport(st, map[string]any{"event": "baseline", "pill": true, "pillStays": true})
+	if !s.drawsFlagPill("sim:A") {
+		t.Fatal("before the restart the flag pill is off for a pillStays loader")
+	}
+
+	s2, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.drawsFlagPill("sim:A") {
+		t.Fatal("after a restart the flag pill is off for an app whose loader said pillStays; the app's own pill shows the flag instead")
+	}
+}
+
 func TestPillSeqStaysAheadAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	s, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
