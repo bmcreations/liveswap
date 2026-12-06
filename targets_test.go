@@ -184,11 +184,13 @@ func TestALaunchLeavesOtherTargetsAlone(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	g := newRig(t, writeBuilder(t, builtForBuild))
-	want := func(target string, attached, pill bool) {
+	want := func(target string, attached, pill bool, flagPill ...bool) {
 		t.Helper()
+		flag := len(flagPill) > 0 && flagPill[0]
 		code, out := status(t, g, target)
-		if code != 200 || out["ok"] != true || out["attached"] != attached || out["pill"] != pill || len(out) != 3 {
-			t.Fatalf("/status?target=%s: %d %v, want attached %v pill %v", target, code, out, attached, pill)
+		if code != 200 || out["ok"] != true || out["attached"] != attached || out["pill"] != pill ||
+			out["flagPill"] != flag || len(out) != 4 {
+			t.Fatalf("/status?target=%s: %d %v, want attached %v pill %v flagPill %v", target, code, out, attached, pill, flag)
 		}
 	}
 	want("", false, false)
@@ -199,6 +201,11 @@ func TestStatus(t *testing.T) {
 	report(g, fmt.Sprintf(`{"event":"baseline","ok":true,"pill":true,"launch":%q}`, idA))
 	want("sim:A", true, true)
 	want("sim:B", false, false)
+
+	// A loader that keeps its pill up also gets the flag pill, so /status says so.
+	idC := launchOn(g, "sim:C", "com.example.c")
+	report(g, fmt.Sprintf(`{"event":"baseline","ok":true,"pill":true,"pillStays":true,"launch":%q}`, idC))
+	want("sim:C", true, true, true)
 
 	// A loader from before the pill says nothing about it.
 	idB := launchOn(g, "sim:B", "com.example.b")

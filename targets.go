@@ -44,6 +44,9 @@ type targetLaunch struct {
 	pumpStop    context.CancelFunc  // stops reading the reports of this launch on a phone
 
 	pill        map[string]any     // what the loader should show; nil for none
+	txPill      map[string]any     // the pill for the target's transaction (pillFor); nil for none
+	flagPill    map[string]any     // "Sent to <Agent>" for the newest flag sent to an agent; nil for none
+	flagShown   uint64             // the newest flag id flagPill has shown, so a later revision of it shows nothing
 	pillSeq     int64              // advanced each time what /next sends as the pill changes
 	pillHeld    bool               // a change is on its way to the screen: /next sends no pill until settle ends
 	pillStays   bool               // the loader keeps the pill up while a change lands and reports its area; never held
@@ -203,6 +206,15 @@ func (s *Server) targetStatus(target string) (attached, pill bool) {
 		return false, false
 	}
 	return true, e.inAppPill && e.flagsCurrent()
+}
+
+// drawsFlagPill says whether the pill on target's screen also shows a flag sent to an agent. Only a
+// loader that keeps its pill up (pillStays) gets the flag pill (flagpill.go).
+func (s *Server) drawsFlagPill(target string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.launches[target]
+	return e != nil && e.pillStays
 }
 
 // staleLoader says why an app polling /next or posting /report is not one liveswap launched, or "".
