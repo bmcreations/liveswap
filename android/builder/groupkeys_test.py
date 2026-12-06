@@ -60,6 +60,21 @@ class ChangedKeys(unittest.TestCase):
         r = self.run_pairs({"o/MainKt.class": old, "n/MainKt.class": new}, [("o/MainKt.class", "n/MainKt.class")])
         self.assertEqual(r, {"keys": [111], "unresolved": [], "refuse": [], "refuseAt": []})
 
+    def test_clinit_padding_after_a_wider_index_is_not_a_change(self):
+        # javap pads the column after #N, so #99 -> #100 leaves one space fewer before the comment.
+        old = listing(("static {};", ["ldc2_w        #99                 // long -16777216l",
+                                      "putstatic     #101                // Field AvatarRed:J"]))
+        new = listing(("static {};", ["ldc2_w        #100                // long -16777216l",
+                                      "putstatic     #102               // Field AvatarRed:J"]))
+        r = self.run_pairs({"o/MainKt.class": old, "n/MainKt.class": new}, [("o/MainKt.class", "n/MainKt.class")])
+        self.assertEqual(r["refuse"], [])
+
+    def test_spacing_inside_a_string_is_still_a_change(self):
+        old = listing(restartable("Header", 111, ['ldc #9 // String "a  b"']))
+        new = listing(restartable("Header", 111, ['ldc #9 // String "a b"']))
+        r = self.run_pairs({"o/MainKt.class": old, "n/MainKt.class": new}, [("o/MainKt.class", "n/MainKt.class")])
+        self.assertEqual(r["keys"], [111])
+
     def test_moved_lines_only_is_not_a_change(self):
         old = listing(restartable("Header", 111, [], line=10))
         new = listing(restartable("Header", 111, [], line=12))

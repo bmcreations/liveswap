@@ -186,11 +186,14 @@ def group_key_ints(methods):
 
 def _norm(insns, keys=frozenset()):
     # Constant-pool indices and offsets move when unrelated code changes; the values they name sit
-    # in the trailing comment, which stays. Group keys and sourceInformation strings are masked too:
-    # they move with source offsets (see group_key_ints).
+    # in the trailing comment, which stays. javap pads the column after an index, so whitespace
+    # before the comment collapses too: #99 -> #100 leaves one space fewer. The comment keeps its
+    # spacing, since it carries string values. Group keys and sourceInformation strings are masked
+    # too: they move with source offsets (see group_key_ints).
     out = []
     for l in insns:
-        l = re.sub(r"#\d+(,\s*\d+)?", "#", _INSN.sub("", l)).strip()
+        code, sep, comment = re.sub(r"#\d+(,\s*\d+)?", "#", _INSN.sub("", l)).partition("//")
+        l = (re.sub(r"\s+", " ", code) + sep + comment).strip()
         l = _SRCINFO.sub("// String <srcinfo>", l)
         l = _TRACE.sub(r"\1:<line>)", l)
         i = _INT.search(l)
