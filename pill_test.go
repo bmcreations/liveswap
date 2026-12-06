@@ -190,9 +190,24 @@ func (f *fakeTx) state() (*transaction, []string) {
 
 // newTxRig is newRig with a loupe that has the transaction routes.
 func newTxRig(t *testing.T, build string) (*rig, *fakeTx) {
+	g, ftx, _ := newFlagRig(t, build, nil)
+	return g, ftx
+}
+
+// newFlagRig is newTxRig whose loupe answers /api/flags from ff; nil answers 404, as a loupe
+// without the route does.
+func newFlagRig(t *testing.T, build string, ff *fakeFlags) (*rig, *fakeTx, *fakeFlags) {
 	t.Helper()
 	fl, ftx := &fakeLoupe{}, newFakeTx()
 	lts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == flagsPath {
+			if ff == nil {
+				http.NotFound(w, r)
+				return
+			}
+			ff.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path != txPath {
 			fl.ServeHTTP(w, r)
 			return
@@ -218,7 +233,69 @@ func newTxRig(t *testing.T, build string) (*rig, *fakeTx) {
 	t.Cleanup(cancel)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	return &rig{s: s, ts: ts, loupe: fl}, ftx
+	return &rig{s: s, ts: ts, loupe: fl}, ftx, ff
+}
+
+// fakeFlags is loupe's flag list for one target: GET with after and waitMs long-polls for a
+// flag revised after it, as loupe's flagStore.wait does.
+type fakeFlags struct {
+	mu      sync.Mutex
+	rev     uint64
+	flags   []flagRecord
+	changed chan struct{}
+	headers []http.Header // each GET's headers
+}
+
+func newFakeFlags() *fakeFlags { return &fakeFlags{changed: make(chan struct{})} }
+
+// put stores f (by id) with a new revision and wakes the waiters.
+func (ff *fakeFlags) put(f flagRecord) {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+	ff.rev++
+	f.Rev = ff.rev
+	for i := range ff.flags {
+		if ff.flags[i].ID == f.ID {
+			ff.flags[i] = f
+			close(ff.changed)
+			ff.changed = make(chan struct{})
+			return
+		}
+	}
+	ff.flags = append(ff.flags, f)
+	close(ff.changed)
+	ff.changed = make(chan struct{})
+}
+
+func (ff *fakeFlags) since(after uint64) []flagRecord {
+	out := []flagRecord{}
+	for _, f := range ff.flags {
+		if f.Rev > after {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (ff *fakeFlags) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	after, _ := strconv.ParseUint(q.Get("after"), 10, 64)
+	ff.mu.Lock()
+	ff.headers = append(ff.headers, r.Header.Clone())
+	for q.Get("waitMs") != "" && len(ff.since(after)) == 0 {
+		ch := ff.changed
+		ff.mu.Unlock()
+		select {
+		case <-ch:
+		case <-time.After(30 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		ff.mu.Lock()
+	}
+	out := map[string]any{"rev": ff.rev, "flags": ff.since(after)}
+	ff.mu.Unlock()
+	writeJSON(w, 200, out)
 }
 
 // next is one /next poll from a loader that takes the pill, with the answer's fields.

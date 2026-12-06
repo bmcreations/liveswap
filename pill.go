@@ -298,6 +298,21 @@ func samePill(a, b map[string]any) bool {
 func (s *Server) setPill(st *targetLaunch, p map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	st.txPill = p
+	if p != nil && p["state"] == "working" {
+		// The agent has started on the flag: its pill takes the place of "Sent to <Agent>".
+		st.flagPill = nil
+	}
+	s.showPillLocked(st)
+}
+
+// showPillLocked makes st.pill the one pill the loader shows: an open transaction's, else the
+// pill of a flag sent since, else the transaction's done or failed pill. Under s.mu.
+func (s *Server) showPillLocked(st *targetLaunch) {
+	p := st.txPill
+	if st.flagPill != nil && (p == nil || p["state"] != "working") {
+		p = st.flagPill
+	}
 	if samePill(st.pill, p) {
 		st.pill = p
 		return
@@ -372,7 +387,7 @@ func (s *Server) watch(st *targetLaunch, target string) {
 	}
 	ctx, cancel := context.WithCancel(s.stopCtx())
 	st.watchTarget, st.watchStop = target, cancel
-	st.pill = nil
+	st.pill, st.txPill, st.flagPill = nil, nil, nil
 	st.bumpPill()
 	s.mu.Unlock()
 	go s.runWatch(ctx, st, target)
@@ -383,6 +398,7 @@ func (s *Server) watch(st *targetLaunch, target string) {
 // a value that never goes back, so the first read takes whatever seq loupe has.
 func (s *Server) runWatch(ctx context.Context, st *targetLaunch, target string) {
 	after := int64(-1)
+	flags := false
 	for ctx.Err() == nil {
 		t, seq, err := s.txGet(ctx, target, after)
 		if errors.Is(err, errTxOff) || ctx.Err() != nil {
@@ -404,6 +420,11 @@ func (s *Server) runWatch(ctx context.Context, st *targetLaunch, target string) 
 		}
 		s.setPill(st, pillFor(t, time.Now().UnixMilli()))
 		after = seq
+		if !flags {
+			// A loupe that lists this target's transaction can say when a flag reaches an agent.
+			flags = true
+			go s.runFlagWatch(ctx, st, target)
+		}
 	}
 }
 

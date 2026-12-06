@@ -553,10 +553,14 @@ func (s *Server) stopCtx() context.Context {
 }
 
 // handleStatus answers GET /status?target=<loupe target id> with {"ok":true,"attached":bool,
-// "pill":bool}. attached: liveswap has a launch for target. pill: the app's loader there draws
-// liveswap's in-app pill, so a host showing its own agent pill on that screen can leave it off.
-// A target liveswap doesn't know answers both false. loupe reads it through its /api/ext proxy.
+// "pill":bool,"flagPill":bool}. attached: liveswap has a launch for target. pill: the app's loader
+// there draws liveswap's in-app pill, so a host showing its own agent pill on that screen can leave
+// it off. flagPill: that pill also says "Sent to <Agent>" for a flag, so the host can leave its own
+// flag notice off too; a liveswap from before the flag pill leaves it out. A target liveswap
+// doesn't know answers all false. loupe reads it through its /api/ext proxy.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	attached, pill := s.targetStatus(r.URL.Query().Get("target"))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "attached": attached, "pill": pill})
+	target := r.URL.Query().Get("target")
+	attached, pill := s.targetStatus(target)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "attached": attached, "pill": pill,
+		"flagPill": pill && s.drawsFlagPill(target)})
 }
