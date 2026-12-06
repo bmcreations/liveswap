@@ -388,8 +388,9 @@ func (s *Server) thunkPath() (string, error) {
 	return p, nil
 }
 
-// warmIOS builds liveswap-thunk in the background when a simulator launch names liveswap, so the
-// first iOS apply doesn't wait for it. With -build-cmd the builder brings its own.
+// warmIOS builds liveswap-thunk in the background when an iOS launch names liveswap, or when
+// liveswap restarts with one saved, so the first iOS apply doesn't wait for it. With -build-cmd the
+// builder brings its own.
 func (s *Server) warmIOS() {
 	if s.cfg.BuildCmd != "" {
 		return

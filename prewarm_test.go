@@ -78,3 +78,48 @@ func TestALaunchDuringAPrewarmGetsItsOwn(t *testing.T) {
 		t.Errorf("prewarms ran for %v, want two, the last for launch %s", runs, s.currentLaunch())
 	}
 }
+
+// A restarted liveswap warms liveswap-thunk for an iOS app it launched before the restart, so the
+// first apply after an upgrade doesn't wait minutes for the thunk to build. That app sends no new
+// launch, which is what warms it otherwise.
+func TestRestartWarmsTheThunkForASavedIOSLaunch(t *testing.T) {
+	thunk := mkfile(t, filepath.Join(t.TempDir(), "liveswap-thunk"), "")
+	t.Setenv("LIVESWAP_THUNK", thunk)
+	for _, tc := range []struct {
+		platform string
+		warm     bool
+	}{{"ios-simulator", true}, {"android", false}} {
+		dir := t.TempDir()
+		s, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.newLaunch("t")
+		s.recordLaunch(launchSpecRequest{Target: "t", Platform: tc.platform, Package: "com.example.a"})
+
+		s2, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A warm runs in the background: wait for it, or give it time to show up when none should.
+		wait := 300 * time.Millisecond
+		if tc.warm {
+			wait = 2 * time.Second
+		}
+		got := ""
+		for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			s2.thunkMu.Lock()
+			got = s2.thunk
+			s2.thunkMu.Unlock()
+			if got != "" {
+				break
+			}
+		}
+		if tc.warm && got != thunk {
+			t.Errorf("%s: after a restart the thunk is %q, not warmed; the first apply builds it", tc.platform, got)
+		}
+		if !tc.warm && got != "" {
+			t.Errorf("%s: a restart warmed the iOS thunk for an Android launch", tc.platform)
+		}
+	}
+}
