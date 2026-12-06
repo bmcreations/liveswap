@@ -106,7 +106,6 @@ func noNotice(t *testing.T, who string, ch <-chan map[string]any) {
 func TestEachTargetAppliesToItsOwnLaunch(t *testing.T) {
 	g := newRig(t, writeBuilder(t, builtForBuild))
 	idA := launchOn(g, "sim:A", "com.example.a")
-	time.Sleep(time.Millisecond) // launch ids are nanosecond times
 	idB := launchOn(g, "sim:B", "com.example.b")
 	gotA, gotB := make(chan map[string]any, 8), make(chan map[string]any, 8)
 	appOn(t, g, idA, gotA)
@@ -155,7 +154,6 @@ func TestALaunchLeavesOtherTargetsAlone(t *testing.T) {
 	g := newRig(t, writeBuilder(t, builtForBuild))
 	idA := launchOn(g, "sim:A", "com.example.a")
 	report(g, fmt.Sprintf(`{"event":"baseline","ok":true,"weakCheck":true,"uuids":["UA"],"pill":true,"launch":%q}`, idA))
-	time.Sleep(time.Millisecond)
 	launchOn(g, "sim:B", "com.example.b")
 	launchOn(g, "sim:B", "com.example.b")
 	a := g.s.targetEntry("sim:A")
@@ -294,7 +292,6 @@ func TestEachTargetResolvesItsOwnApp(t *testing.T) {
 	launch("avd:A", "com.example.a")
 	idA := g.s.launchID(g.s.targetEntry("avd:A"))
 	report(g, `{"event":"attach","ok":true,"pill":true,"target":"avd:A"}`)
-	time.Sleep(time.Millisecond)
 	launch("avd:B", "com.example.b")
 
 	if id := g.s.launchID(g.s.targetEntry("avd:A")); id != idA {
@@ -313,5 +310,46 @@ func TestEachTargetResolvesItsOwnApp(t *testing.T) {
 	code, out := applyTo(t, g, "target=avd:C&project="+url.QueryEscape(root), nil)
 	if code != 409 || out["code"] != "noLaunch" || fmt.Sprint(out["launchedOn"]) != "[avd:A avd:B]" {
 		t.Fatalf("apply to a target with no launch: %d %v", code, out)
+	}
+}
+
+func TestRelaunchOnTheSameTargetGetsANewID(t *testing.T) {
+	s := &Server{}
+	a := s.newLaunch("sim:A").id
+	b := s.newLaunch("sim:A").id
+	if a == "" || a == b {
+		t.Fatalf("relaunch id %q then %q; a repeated id lets the previous process keep this launch's patches", a, b)
+	}
+	if c := s.newLaunch("sim:B").id; c == a || c == b {
+		t.Fatalf("sim:B launch id %q collides with another target", c)
+	}
+}
+
+func TestPillSeqStaysAheadAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.newLaunch("sim:A")
+	s.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.a"})
+	s.mu.Lock()
+	e := s.launches["sim:A"]
+	e.pillSeq = time.Now().UnixMilli() + 10_000
+	sent := e.pillSeq
+	s.saveLaunchesLocked()
+	s.mu.Unlock()
+
+	s2, err := NewServer(Config{DataDir: dir, SrcDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.mu.Lock()
+	e2 := s2.launches["sim:A"]
+	s2.advancePillSeq(e2)
+	got := e2.pillSeq
+	s2.mu.Unlock()
+	if got <= sent {
+		t.Fatalf("after restart the next pillSeq is %d, at or below the last one sent %d; the loader drops a pillSeq that does not move forward", got, sent)
 	}
 }

@@ -319,7 +319,7 @@ func (s *Server) showPillLocked(st *targetLaunch) {
 	}
 	st.pill = p
 	if !st.pillHeld {
-		st.bumpPill()
+		s.advancePillSeq(st)
 	}
 }
 
@@ -338,15 +338,16 @@ func (s *Server) holdPill(st *targetLaunch, on bool) {
 	}
 	st.pillHeld = on
 	if st.pill != nil {
-		st.bumpPill()
+		s.advancePillSeq(st)
 	}
 }
 
-// bumpPill wakes st's /next with a new pillSeq. Under Server.mu.
-func (t *targetLaunch) bumpPill() {
-	t.pillSeq++
-	close(t.changed)
-	t.changed = make(chan struct{})
+// Under Server.mu.
+func (s *Server) advancePillSeq(st *targetLaunch) {
+	st.pillSeq++
+	close(st.changed)
+	st.changed = make(chan struct{})
+	s.saveLaunchesLocked()
 }
 
 // pillLocked is the pill /next sends: none while held. A working pill's ttlMs counts from now,
@@ -388,7 +389,7 @@ func (s *Server) watch(st *targetLaunch, target string) {
 	ctx, cancel := context.WithCancel(s.stopCtx())
 	st.watchTarget, st.watchStop = target, cancel
 	st.pill, st.txPill, st.flagPill = nil, nil, nil
-	st.bumpPill()
+	s.advancePillSeq(st)
 	s.mu.Unlock()
 	go s.runWatch(ctx, st, target)
 }

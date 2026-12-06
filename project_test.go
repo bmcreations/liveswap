@@ -835,7 +835,6 @@ func TestLoaderFlagsSurviveARestartForTheirLaunch(t *testing.T) {
 		t.Fatalf("after a restart: weakCheck %v tokens %v uuids %v", s2.loaderChecksWeak(), s2.loaderReadsTokens(), s2.newest().uuids)
 	}
 	// Another launch's process has said nothing yet.
-	time.Sleep(time.Millisecond) // launch ids are nanosecond times
 	s2.newLaunch("sim:A")
 	s2.recordLaunch(launchSpecRequest{Target: "sim:A", Platform: "ios-simulator", Package: "com.example.app"})
 	if s3 := restart(); s3.loaderChecksWeak() || s3.loaderReadsTokens() || len(s3.newest().uuids) != 0 {

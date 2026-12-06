@@ -231,13 +231,8 @@ func (s *Server) newLaunch(target string) *targetLaunch {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entryLocked(target)
-	e.id = strconv.FormatInt(time.Now().UnixNano(), 10)
-	for _, o := range s.launches {
-		// UnixNano can repeat on a coarse clock; two targets never share an id.
-		if o != e && o.id == e.id {
-			e.id += "-" + strconv.Itoa(len(s.launches))
-		}
-	}
+	s.launchSeq++
+	e.id = strconv.FormatInt(s.launchSeq, 10)
 	s.recent = target
 	return e
 }
@@ -287,11 +282,13 @@ type savedTarget struct {
 	Tokens    bool     `json:"tokens,omitempty"`
 	UUIDs     []string `json:"uuids,omitempty"`
 	InAppPill bool     `json:"inAppPill,omitempty"`
+	PillSeq   int64    `json:"pillSeq,omitempty"`
 }
 
 type savedLaunches struct {
-	Recent   string        `json:"recent"`
-	Launches []savedTarget `json:"launches"`
+	Recent    string        `json:"recent"`
+	LaunchSeq int64         `json:"launchSeq,omitempty"`
+	Launches  []savedTarget `json:"launches"`
 }
 
 // saveLaunchesLocked writes launches.json.
@@ -299,12 +296,12 @@ func (s *Server) saveLaunchesLocked() {
 	if s.cfg.DataDir == "" {
 		return
 	}
-	out := savedLaunches{Recent: s.recent}
+	out := savedLaunches{Recent: s.recent, LaunchSeq: s.launchSeq}
 	for _, e := range s.launches {
 		if !e.launched() {
 			continue
 		}
-		t := savedTarget{launchRecord: e.rec, Launch: e.id}
+		t := savedTarget{launchRecord: e.rec, Launch: e.id, PillSeq: e.pillSeq}
 		if e.flagsCurrent() {
 			// A new launch's process has said nothing yet: its flags aren't the last one's.
 			t.WeakCheck, t.Tokens, t.UUIDs, t.InAppPill = e.weakCheck, e.tokens, slices.Clone(e.uuids), e.inAppPill
@@ -325,6 +322,7 @@ func (s *Server) loadLaunches() {
 		if json.Unmarshal(b, &in) != nil {
 			return
 		}
+		s.launchSeq = in.LaunchSeq
 		for _, l := range in.Launches {
 			if l.Package == "" {
 				continue
@@ -332,6 +330,9 @@ func (s *Server) loadLaunches() {
 			e := s.entryLocked(l.Target)
 			e.rec, e.id = l.launchRecord, l.Launch
 			e.weakCheck, e.tokens, e.uuids, e.inAppPill = l.WeakCheck, l.Tokens, l.UUIDs, l.InAppPill
+			if l.PillSeq > e.pillSeq {
+				e.pillSeq = l.PillSeq
+			}
 			if l.WeakCheck || l.Tokens || len(l.UUIDs) > 0 || l.InAppPill {
 				e.flagsFrom = l.Launch
 			}

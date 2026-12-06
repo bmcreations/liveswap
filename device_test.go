@@ -449,7 +449,6 @@ func TestPhonePillAfterRestart(t *testing.T) {
 	}
 	g.s.mu.Unlock()
 
-	time.Sleep(5 * time.Millisecond) // the clock that seeds pillSeq moves past the old run's bumps
 	s2, err := NewServer(g.s.cfg)
 	if err != nil {
 		t.Fatal(err)
