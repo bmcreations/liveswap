@@ -491,14 +491,15 @@ loupe's `feat/agent-transactions`). liveswap:
   otherwise. A rebuild changes the text to "… is rebuilding the app…";
 - follows the target's transaction with one long-poll watcher, so a transaction another caller
   opens or closes shows too;
-- with the iOS loader, leaves the pill up from `/begin` until the check or the error shows, and
-  leaves the pill's area out of the settle shots and the `changed` compare. The loader says
-  `pillStays: true` in its baseline report and reports the area with each pill it shows (a
+- with the iOS loader or the Android runtime, leaves the pill up from `/begin` until the check or
+  the error shows, and leaves the pill's area out of the settle shots and the `changed` compare.
+  The loader says `pillStays: true` in its baseline report (the Android runtime in its attach
+  report, on API 29 and up) and reports the area with each pill it shows (a
   `pill` report with `rect` and `screen`, in the screen's pixels), and the patch report carries it
   again as `pillRect` and `pillScreen`. `/apply` answers it as `pillArea`. While the area is left
   out, `changed` ignores a pixel that moves by 4 levels or less per channel: on a physical iPhone
   a no-op apply moved about 150k pixels by 1 to 3 levels while the pill was up;
-- for a loader that doesn't say `pillStays` (Android, an older iOS loader), holds the pill back
+- for a loader that doesn't say `pillStays` (an older loader or Android runtime), holds the pill back
   from the moment a patch is published or a relaunch starts until the settle shots are in, so the
   settle screenshot has no pill in it. The check shows before the `ui` read, which leaves it out
   because the pill isn't an accessibility element.

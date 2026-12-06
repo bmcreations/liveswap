@@ -126,6 +126,8 @@ final class PillView implements Pill.Shower {
     private static final long DWELL_DONE_MS = 1500, DWELL_FAILED_MS = 3000;
     /** At most one haptic this often. */
     private static final long HAPTIC_GAP_MS = 1000;
+    /** Room past the capsule in area(), for its shadow and spring overshoot. */
+    private static final float AREA_SLACK_DP = 12;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private LinearLayout pill;
@@ -148,6 +150,10 @@ final class PillView implements Pill.Shower {
     /** What the pill shows or is changing to; null while it is hidden or going. */
     private String shownState, shownLine;
     private long lastHaptic = Long.MIN_VALUE / 2;
+    /** The capsule's width once its entrance or change is over. */
+    private int targetWidth;
+    /** What area() answers: set on the main thread, read on the poll thread. */
+    private volatile int[][] area;
 
     /** From the poll thread. A hide blocks until a frame without the pill is drawn. */
     @Override
@@ -181,6 +187,7 @@ final class PillView implements Pill.Shower {
         changes++;
         shownState = null;
         shownLine = null;
+        area = null;
         if (pill == null || pill.getParent() == null) {
             done.countDown();
             return;
@@ -211,6 +218,7 @@ final class PillView implements Pill.Shower {
         shownLine = line;
         if (from == null) appear(decor, p, line, still);
         else if (changed) change(p, line, still);
+        area = measureArea(decor);
         if (!p.state.equals(from) && !p.state.equals("working")) buzz(p.state.equals("done"));
         boolean working = p.state.equals("working"), ok = p.state.equals("done");
         main.postDelayed(new Runnable() {
@@ -229,6 +237,7 @@ final class PillView implements Pill.Shower {
         setStroke(p, false);
         setContent(decor, p, line, still);
         int full = width(decor, line);
+        targetWidth = full;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 full, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         lp.topMargin = top(decor) + dp(c, TOP_DP);
@@ -249,13 +258,14 @@ final class PillView implements Pill.Shower {
                 .setStartDelay(0).setDuration(DOT_MS).setInterpolator(SPRING).start();
         resize(lp, full, OPEN_DELAY_MS, MORPH_MS, SPRING);
         fadeContent(1f, REVEAL_DELAY_MS, TEXT_IN_MS);
-        // A patch takes the working pill down at once, so the check usually arrives this way.
+        // An older liveswap takes the working pill down for a patch, so the check often arrives this way.
         land(p, REVEAL_DELAY_MS, OPEN_DELAY_MS + MORPH_MS);
     }
 
     private void disappear(final int shown) {
         shownState = null;
         shownLine = null;
+        area = null;
         // So the second half of a change, or a pop, doesn't play on a going pill.
         changes++;
         final Runnable gone = new Runnable() {
@@ -321,6 +331,7 @@ final class PillView implements Pill.Shower {
         final FrameLayout decor = (FrameLayout) pill.getParent();
         final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pill.getLayoutParams();
         int to = width(decor, line);
+        targetWidth = to;
         if (morph != null) morph.cancel();
         // A change during the entrance takes over from the content's fade-in.
         if (reveal != null) reveal.cancel();
@@ -487,6 +498,42 @@ final class PillView implements Pill.Shower {
                 ? (ok ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.REJECT)
                 : (ok ? HapticFeedbackConstants.VIRTUAL_KEY : HapticFeedbackConstants.LONG_PRESS);
         pill.performHapticFeedback(kind);
+    }
+
+    /**
+     * Everything the pill can cover while it is up, in the screen's pixels: {x, y, w, h} and the
+     * screen's {w, h}, or null while it is hidden. It runs from the screen's top edge, so the status
+     * bar behind the pill is in it, down past the capsule's shadow, and across the capsule at its
+     * done pop's scale. liveswap leaves it out of the screenshots it compares while a change lands
+     * (pillStays). From any thread.
+     */
+    int[][] area() {
+        return area;
+    }
+
+    private int[][] measureArea(FrameLayout decor) {
+        if (pill == null || pill.getParent() != decor || targetWidth <= 0 || decor.getDisplay() == null) return null;
+        Context c = decor.getContext();
+        int height = pill.getMeasuredHeight();
+        if (height <= 0) {
+            pill.measure(View.MeasureSpec.makeMeasureSpec(targetWidth, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            height = pill.getMeasuredHeight();
+        }
+        android.graphics.Point screen = new android.graphics.Point();
+        decor.getDisplay().getRealSize(screen);
+        int[] at = new int[2];
+        decor.getLocationOnScreen(at);
+        int frame = decor.getWidth() > 0 ? decor.getWidth() : screen.x - at[0];
+        int slack = dp(c, AREA_SLACK_DP);
+        int half = (int) Math.ceil(targetWidth * POP_SCALE / 2) + slack;
+        int center = at[0] + frame / 2;
+        int top = at[1] + ((FrameLayout.LayoutParams) pill.getLayoutParams()).topMargin;
+        int bottom = top + (int) Math.ceil(height * POP_SCALE) + slack;
+        int left = Math.max(0, center - half), right = Math.min(screen.x, center + half);
+        bottom = Math.min(screen.y, bottom);
+        if (right <= left || bottom <= 0) return null;
+        return new int[][] {{left, 0, right - left, bottom}, {screen.x, screen.y}};
     }
 
     /** The decor view of the activity window that has focus, else the last one shown. */

@@ -36,6 +36,8 @@ public final class Liveswap {
 
     /** The loupe target start was given, or "". Set before the poll thread starts. */
     static volatile String target = "";
+    /** The edit pill, for the area a patch report carries (pillRect). */
+    private static volatile PillView pillView;
     private static final long RECOMPOSE_CAP_MS = 5000L;
     private static final long QUIET_MS = 100L;
 
@@ -145,7 +147,26 @@ public final class Liveswap {
                 Log.w(TAG, msg);
             }
         });
-        p.pill = new PillView();
+        final PillView view = new PillView();
+        pillView = view;
+        p.pill = new Pill.Shower() {
+            private int[][] sent;
+
+            @Override
+            public void show(Pill pill) {
+                view.show(pill);
+                // pillStays: tell liveswap where the pill is, so it leaves that area out of the
+                // screenshots it compares. Sent from this thread, after the draw, once per change.
+                int[][] area = view.area();
+                if (area == null || sameArea(area, sent)) return;
+                sent = area;
+                try {
+                    report(base, new JSONObject().put("event", "pill")
+                            .put("rect", ints(area[0])).put("screen", ints(area[1])));
+                } catch (JSONException ignored) {
+                }
+            }
+        };
         try {
             p.poll(0); // reads /seq, so the attach report can carry it
             JSONObject attach = new JSONObject();
@@ -154,7 +175,9 @@ public final class Liveswap {
                         .put("package", context.getPackageName()).put("startSeq", p.seq)
                         // pill: PillView draws on API 29 and up only; loupe reads this from
                         // /status to leave its own pill off.
-                        .put("pill", Build.VERSION.SDK_INT >= 29);
+                        .put("pill", Build.VERSION.SDK_INT >= 29)
+                        // pillStays: the pill stays up while a patch lands; liveswap masks it.
+                        .put("pillStays", Build.VERSION.SDK_INT >= 29);
             } catch (JSONException ignored) {
             }
             report(base, attach);
@@ -237,6 +260,8 @@ public final class Liveswap {
         }
         try {
             result.put("appliedAt", System.currentTimeMillis());
+            int[][] area = pillView == null ? null : pillView.area();
+            if (area != null) result.put("pillRect", ints(area[0])).put("pillScreen", ints(area[1]));
         } catch (JSONException ignored) {
         }
         Log.i(TAG, "patch " + seq + ": " + result);
@@ -393,6 +418,16 @@ public final class Liveswap {
             case REDEFINE_NO_BYTES: return "AGENT_NO_BYTES";
             default: return "JVMTI_" + code;
         }
+    }
+
+    private static boolean sameArea(int[][] a, int[][] b) {
+        return b != null && java.util.Arrays.equals(a[0], b[0]) && java.util.Arrays.equals(a[1], b[1]);
+    }
+
+    private static JSONArray ints(int[] v) {
+        JSONArray a = new JSONArray();
+        for (int x : v) a.put(x);
+        return a;
     }
 
     static void report(String base, JSONObject body) {
