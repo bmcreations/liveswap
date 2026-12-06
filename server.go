@@ -77,6 +77,7 @@ type Server struct {
 	// (targets.go). recent is the target of the newest launch.
 	launches  map[string]*targetLaunch
 	recent    string
+	launchSeq int64
 	reportLog *os.File
 	applyLog  *os.File // applies.jsonl, one row per /apply
 

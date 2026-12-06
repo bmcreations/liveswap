@@ -76,7 +76,6 @@ func TestBuildsSeeTheLaunchID(t *testing.T) {
 	if first == "" || launch() != first {
 		t.Errorf("LIVESWAP_LAUNCH changed between builds of one launch: %q", first)
 	}
-	time.Sleep(time.Millisecond)
 	s.newLaunch("")
 	if got := launch(); got == first {
 		t.Errorf("LIVESWAP_LAUNCH stayed %q across a new launch", got)
