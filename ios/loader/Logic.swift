@@ -133,6 +133,8 @@ enum LiveswapRedraw {
 /// - `patches/<name>`: a patch dylib, written first.
 /// - `notice.json`: the notice `/next` would answer, written last, with `bytes`, the patch's size,
 ///   and `launch`, the `LIVESWAP_LAUNCH` this process was started with.
+/// - `pill.json`: the pill a /next reply would carry, as `pill` and `pillSeq`, with `launch`.
+///   liveswap writes it whenever `pillSeq` moves, and first when a transaction starts.
 /// - `reports-<launch>.jsonl`: the loader's reports, one JSON object per line, appended. liveswap
 ///   reads it from the offset it reached last time and keeps whole lines only.
 /// - `loaded`: the loader's pid, written as soon as it is loaded, for loupe to confirm.
@@ -161,6 +163,17 @@ enum LiveswapFolder {
         guard let have = size(name) else { return .arriving }
         if let bytes = notice["bytes"] as? Int, have != bytes { return .arriving }
         return .apply(notice)
+    }
+
+    /// What pill.json's contents `data` say to show, or nil to leave the pill as it is: no file, a
+    /// file being written, a pill from another launch, or one no newer than `seq`, the pillSeq
+    /// shown last. A pill's ttlMs counts from when liveswap wrote the file, so it ends up to one
+    /// write's time later on the phone.
+    static func pill(_ data: Data?, launch: String?, after seq: Int) -> (seq: Int, pill: LiveswapPill?)? {
+        guard let data, let file = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let launch, file["launch"] as? String != launch { return nil }
+        guard let read = LiveswapPill.read(file), read.seq > seq else { return nil }
+        return read
     }
 
     /// A patch name is a file in `patches/`, never a path out of it.

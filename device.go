@@ -6,6 +6,7 @@ package main
 // /api/app-file route:
 //
 //   - an apply PUTs patches/<name>, then notice.json, which names the patch, its size and the launch;
+//   - pill.json holds the pill /next would send, rewritten each time its pillSeq moves;
 //   - a pump GETs reports-<launch>.jsonl and feeds each new whole line to ingestReport, as a POST
 //     to /report would be.
 //
@@ -122,6 +123,11 @@ func (s *Server) pushPatch(ctx context.Context, st *targetLaunch, notice map[str
 	if err != nil {
 		return err
 	}
+	// The pill is held by now: the cleared pill goes first, so the loader takes it down before the
+	// patch lands, as a /next reply carrying the notice would.
+	if err := s.writePill(ctx, st, from); err != nil {
+		log.Printf("liveswap: %v", err)
+	}
 	if err := s.loupe.putAppFile(ctx, l.Target, l.Package, deviceDir+"/patches/"+name, patch, from); err != nil {
 		return fmt.Errorf("writing the patch to the app: %w", err)
 	}
@@ -129,6 +135,59 @@ func (s *Server) pushPatch(ctx context.Context, st *targetLaunch, notice map[str
 		return fmt.Errorf("writing the notice to the app: %w", err)
 	}
 	return nil
+}
+
+// writePill puts st's pill in the app's container as pill.json, as /next would send it, when its
+// pillSeq has moved since the last write for this launch (LiveswapFolder.pill). A launch that has
+// shown no pill yet has nothing on its screen to take down, so no pill writes nothing. Writes go
+// one at a time, so the file's pillSeq never goes back.
+func (s *Server) writePill(ctx context.Context, st *targetLaunch, from http.Header) error {
+	st.pillWriting.Lock()
+	defer st.pillWriting.Unlock()
+	s.mu.Lock()
+	l, launch, seq, p, wrote := st.rec, st.id, st.pillSeq, st.pillLocked(), st.pillWrote
+	s.mu.Unlock()
+	if wrote.launch == launch && wrote.seq >= seq || wrote.launch != launch && p == nil {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{"launch": launch, "pillSeq": seq, "pill": p})
+	if err != nil {
+		return err
+	}
+	if err := s.loupe.putAppFile(ctx, l.Target, l.Package, deviceDir+"/pill.json", body, from); err != nil {
+		return fmt.Errorf("writing the pill to the app: %w", err)
+	}
+	s.mu.Lock()
+	st.pillWrote = pillWrite{launch, seq}
+	s.mu.Unlock()
+	return nil
+}
+
+// pumpPill keeps pill.json on a phone in step with st's pill until ctx ends: it writes after each
+// change, and a second after a write that failed.
+func (s *Server) pumpPill(ctx context.Context, st *targetLaunch) {
+	failing := false
+	for {
+		s.mu.Lock()
+		changed := st.changed
+		s.mu.Unlock()
+		var retry <-chan time.Time
+		if err := s.writePill(ctx, st, http.Header{}); err != nil && ctx.Err() == nil {
+			if !failing {
+				log.Printf("liveswap: %v", err)
+			}
+			failing = true
+			retry = time.After(time.Second)
+		} else {
+			failing = false
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		case <-retry:
+		}
+	}
 }
 
 // reportsPath is the loader's reports file for a launch (LiveswapFolder.reports).
@@ -161,7 +220,7 @@ func newReports(buf []byte, off int) (lines [][]byte, next int) {
 
 // startReportPump reads the reports of st's current launch from the app's container until the next
 // launch on that phone, and marks the app as polling while it answers: the device has no /next to
-// count.
+// count. It also starts pumpPill for the launch.
 func (s *Server) startReportPump(st *targetLaunch) {
 	ctx, cancel := context.WithCancel(s.stopCtx())
 	s.mu.Lock()
@@ -171,6 +230,9 @@ func (s *Server) startReportPump(st *targetLaunch) {
 	st.pumpStop = cancel
 	l, launch := st.rec, st.id
 	s.mu.Unlock()
+	// A phone never polls /next, which is where a simulator's watcher starts, so it starts here.
+	s.watch(st, l.Target)
+	go s.pumpPill(ctx, st)
 	fast := s.cfg.DevicePoll
 	if fast <= 0 {
 		fast = 250 * time.Millisecond

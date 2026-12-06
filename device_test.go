@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -86,9 +87,14 @@ type phoneLoupe struct {
 	fmu    sync.Mutex
 	files  map[string][]byte
 	writes []string // PUT paths, in order
+	tx     *fakeTx  // serves /api/transactions when set; set it before the first launch
 }
 
 func (p *phoneLoupe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == txPath && p.tx != nil && r.Header.Get("Authorization") == "Bearer tok" {
+		p.tx.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path != "/api/app-file" {
 		p.fakeLoupe.ServeHTTP(w, r)
 		return
@@ -150,17 +156,12 @@ func newPhoneRig(t *testing.T, build string) (*rig, *phoneLoupe) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The report pumps and the transaction watcher end with the server.
+	stop, cancel := context.WithCancel(context.Background())
+	s.stop = stop
+	t.Cleanup(cancel)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	t.Cleanup(func() {
-		s.mu.Lock()
-		for _, e := range s.launches {
-			if e.pumpStop != nil {
-				e.pumpStop()
-			}
-		}
-		s.mu.Unlock()
-	})
 	return &rig{s: s, ts: ts, loupe: pl.fakeLoupe}, pl
 }
 
@@ -346,6 +347,182 @@ func TestWriteBaselineArgsSignsAPhoneBuild(t *testing.T) {
 	for _, want := range []string{"DEVELOPMENT_TEAM=2X56L589EV", "CODE_SIGNING_ALLOWED=YES", "-scheme"} {
 		if !slices.Contains(args, want) {
 			t.Errorf("args %q lack %q", args, want)
+		}
+	}
+}
+
+// pillFile reads pill.json from the phone, or nil when there is none.
+func pillFile(t *testing.T, pl *phoneLoupe) map[string]any {
+	t.Helper()
+	b, ok := pl.file("Library/liveswap/pill.json")
+	if !ok {
+		return nil
+	}
+	var f map[string]any
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatalf("pill.json %s: %v", b, err)
+	}
+	return f
+}
+
+// waitPillFile waits for pill.json to satisfy ok.
+func waitPillFile(t *testing.T, pl *phoneLoupe, ok func(map[string]any) bool) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f := pillFile(t, pl)
+		if f != nil && ok(f) {
+			return f
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pill.json %v", f)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A phone reads its pill from pill.json, which liveswap writes as the pill changes: nothing until
+// the launch has a pill, then each change with the launch and a pillSeq that only goes up.
+func TestPillOnAPhone(t *testing.T) {
+	g, pl := newPhoneRig(t, "true")
+	if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	st := g.s.newest()
+	launch := g.s.currentLaunch()
+	g.s.setPill(st, nil)
+	time.Sleep(50 * time.Millisecond)
+	if f := pillFile(t, pl); f != nil {
+		t.Fatalf("no pill yet, but pill.json %v", f)
+	}
+
+	g.s.setPill(st, map[string]any{"id": "tx1", "state": "working", "text": "Claude is making changes…",
+		"expiresAt": time.Now().Add(time.Minute).UnixMilli(), "accent": "#ff8800"})
+	f := waitPillFile(t, pl, func(f map[string]any) bool { return f["pill"] != nil })
+	p := f["pill"].(map[string]any)
+	if f["launch"] != launch || p["state"] != "working" || p["accent"] != "#ff8800" || p["expiresAt"] != nil {
+		t.Fatalf("pill.json %v", f)
+	}
+	if ttl, _ := p["ttlMs"].(float64); ttl <= 50_000 || ttl > 60_000 {
+		t.Fatalf("ttlMs %v", p["ttlMs"])
+	}
+	first := f["pillSeq"].(float64)
+
+	g.s.setPill(st, nil)
+	f = waitPillFile(t, pl, func(f map[string]any) bool { return f["pill"] == nil })
+	if f["pillSeq"].(float64) <= first || f["launch"] != launch {
+		t.Fatalf("cleared pill.json %v", f)
+	}
+}
+
+// A phone launch follows its target's transaction from the start: a phone never polls /next, so
+// pill.json has to appear with no /begin and no apply.
+func TestPhoneLaunchWatchesItsTransaction(t *testing.T) {
+	g, pl := newPhoneRig(t, "true")
+	pl.tx = newFakeTx()
+	if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	launch := g.s.currentLaunch()
+	pl.tx.post("claude", "s", "")
+	f := waitPillFile(t, pl, func(f map[string]any) bool { return f["pill"] != nil })
+	if p := f["pill"].(map[string]any); f["launch"] != launch || p["state"] != "working" {
+		t.Fatalf("pill.json %v", f)
+	}
+}
+
+// After liveswap restarts, the restored phone launch watches its transaction again, and its first
+// pill.json carries a pillSeq above the last one the app saw, which the loader would otherwise drop.
+func TestPhonePillAfterRestart(t *testing.T) {
+	g, pl := newPhoneRig(t, "true")
+	pl.tx = newFakeTx()
+	if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	launch := g.s.currentLaunch()
+	pl.tx.post("claude", "s", "")
+	before := waitPillFile(t, pl, func(f map[string]any) bool { return f["pill"] != nil })["pillSeq"].(float64)
+	g.s.mu.Lock()
+	for _, e := range g.s.launches {
+		e.pumpStop()
+		e.watchStop()
+	}
+	g.s.mu.Unlock()
+
+	time.Sleep(5 * time.Millisecond) // the clock that seeds pillSeq moves past the old run's bumps
+	s2, err := NewServer(g.s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s2.mu.Lock()
+		for _, e := range s2.launches {
+			if e.pumpStop != nil {
+				e.pumpStop()
+			}
+			if e.watchStop != nil {
+				e.watchStop()
+			}
+		}
+		s2.mu.Unlock()
+	})
+	// The transaction is still open: the new watcher reads it and writes it with a higher seq.
+	f := waitPillFile(t, pl, func(f map[string]any) bool { return f["pillSeq"].(float64) > before && f["pill"] != nil })
+	if f["launch"] != launch {
+		t.Fatalf("after restart pill.json %v, last pillSeq before %v", f, before)
+	}
+}
+
+// With a pill on the phone, an apply's cleared pill is written before the patch and its notice.
+func TestPushPatchClearsThePillFirst(t *testing.T) {
+	g, pl := newPhoneRig(t, "true")
+	if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	st := g.s.newest()
+	g.s.setPill(st, map[string]any{"id": "tx1", "state": "working", "text": "Claude is making changes…",
+		"expiresAt": time.Now().Add(time.Minute).UnixMilli()})
+	waitPillFile(t, pl, func(f map[string]any) bool { return f["pill"] != nil })
+	if err := os.WriteFile(filepath.Join(g.s.patchesDir, "p-3.dylib"), []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The pump writes the held pill on its own as well; stop it so the order below is pushPatch's.
+	g.s.mu.Lock()
+	st.pumpStop()
+	g.s.mu.Unlock()
+	pl.fmu.Lock()
+	pl.writes = nil
+	pl.fmu.Unlock()
+	g.s.holdPill(st, true)
+	if err := g.s.pushPatch(t.Context(), st, map[string]any{"seq": float64(3), "name": "p-3.dylib"}, http.Header{}); err != nil {
+		t.Fatal(err)
+	}
+	pl.fmu.Lock()
+	writes := strings.Join(pl.writes, " ")
+	pl.fmu.Unlock()
+	if writes != "Library/liveswap/pill.json Library/liveswap/patches/p-3.dylib Library/liveswap/notice.json" {
+		t.Fatalf("writes %s", writes)
+	}
+	if f := pillFile(t, pl); f["pill"] != nil {
+		t.Fatalf("pill.json %v", f)
+	}
+}
+
+// /status says the app draws its own pill on a phone when its loader said so, and leaves the pill
+// to loupe for a loader from before the phone's pill.
+func TestStatusPillOnAPhone(t *testing.T) {
+	for _, tc := range []struct {
+		baseline string
+		pill     bool
+	}{{`{"event":"baseline","pill":true}`, true}, {`{"event":"baseline","pill":false}`, false}, {`{"event":"baseline"}`, false}} {
+		g, pl := newPhoneRig(t, "true")
+		if code, out := launchSpec(t, g, phoneLaunchBody(phoneUDID, phoneTeam)); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		pl.appendFile(reportsPath(g.s.currentLaunch()), tc.baseline+"\n")
+		waitPolling(t, g)
+		if attached, pill := g.s.targetStatus(phoneTarget); !attached || pill != tc.pill {
+			t.Errorf("%s: attached %v pill %v", tc.baseline, attached, pill)
 		}
 	}
 }

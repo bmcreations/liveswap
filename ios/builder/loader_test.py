@@ -69,6 +69,12 @@ func answer(_ c: [String: Any]) -> Any {
         guard let r = LiveswapPill.read(c["reply"] as! [String: Any]) else { return NSNull() }
         guard let p = r.pill else { return [r.seq] }
         return [r.seq, p.state.rawValue, p.line, p.ttlMs] as [Any]
+    case "folderPill":
+        // data: pill.json's text, or null for no file; answers like "pill", null to leave the pill.
+        let data = (c["data"] as? String).map { Data($0.utf8) }
+        guard let r = LiveswapFolder.pill(data, launch: c["launch"] as? String, after: c["after"] as! Int) else { return NSNull() }
+        guard let p = r.pill else { return [r.seq] }
+        return [r.seq, p.state.rawValue, p.line, p.ttlMs] as [Any]
     case "launchID":
         return LiveswapLaunchID.pick(env: c["env"] as? String, defaults: c["defaults"] as? String) ?? NSNull()
     case "descendant":
@@ -334,6 +340,30 @@ class LogicTest(unittest.TestCase):
 
     def test_pill_absent_from_an_older_liveswap(self):
         self.assertIsNone(self.pill({"seq": 4, "name": "Live_4.dylib"}))
+
+    def folder_pill(self, data, launch="L1", after=0):
+        if data is not None and not isinstance(data, str):
+            data = json.dumps(data)
+        return self.ask(dict(op="folderPill", data=data, launch=launch, after=after))[0]
+
+    PILL_FILE = {"launch": "L1", "pillSeq": 1733300000000,
+                 "pill": {"state": "working", "text": "Claude is making changes…", "ttlMs": 90000, "accent": "#ff8800"}}
+
+    def test_folder_pill_shows_this_launchs_pill(self):
+        self.assertEqual(self.folder_pill(self.PILL_FILE), [1733300000000, "working", "Claude is making changes…", 90000])
+        self.assertEqual(self.folder_pill(dict(self.PILL_FILE, pill=None)), [1733300000000])
+        # Started by hand, with no launch id: any launch's pill.
+        self.assertEqual(self.folder_pill(self.PILL_FILE, launch=None)[0], 1733300000000)
+
+    def test_folder_pill_leaves_the_pill_alone(self):
+        # No file, a file half written, another launch's, or a pill no newer than the one shown.
+        self.assertIsNone(self.folder_pill(None))
+        self.assertIsNone(self.folder_pill('{"launch": "L1", "pillSeq": 17'))
+        self.assertIsNone(self.folder_pill(self.PILL_FILE, launch="L0"))
+        self.assertIsNone(self.folder_pill(dict(self.PILL_FILE, launch=None)))
+        self.assertIsNone(self.folder_pill(self.PILL_FILE, after=1733300000000))
+        self.assertIsNone(self.folder_pill(self.PILL_FILE, after=1733300000001))
+        self.assertIsNone(self.folder_pill({"launch": "L1", "pill": None}))
 
     def launch_id(self, env, defaults):
         return self.ask(dict(op="launchID", env=env, defaults=defaults))[0]

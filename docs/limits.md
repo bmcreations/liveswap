@@ -44,14 +44,18 @@
 
 - The edit pill has run on one iOS simulator and one Android emulator, against loupe's
   `feat/agent-transactions` (`/api/transactions`); against an older loupe there is no pill.
-- No pill on a physical iPhone (the run-folder loader) or on Android below API 29, where the
-  runtime has no public way to find the activity's window.
+- No pill on Android below API 29, where the runtime has no public way to find the activity's
+  window.
+- On a physical iPhone the pill comes through the run folder: liveswap writes `pill.json` through
+  loupe's `/api/app-file`, so each change reaches the phone one write later (0.15 to 0.5 s), and a
+  working pill's lease refresh is a write too. A loader from before this says `pill:false`, and
+  loupe keeps drawing its own pill over it.
 - On a Revyl simulator the pill hasn't been tried.
 - The island emerge (iOS 26+) has run only on simulators: 17, 17 Pro, 17e, Air, 18 Pro and an
   iPad Pro 11-inch (M5). Its island table was measured on simulators, so a real island
   that differs, or Display Zoom, would show as a seam.
-- The pill's haptics haven't been felt: they need an Android phone, and a physical iPhone has no
-  pill yet. Its Reduce Motion and animator-scale-0 paths haven't run on a device.
+- The pill's haptics haven't been felt on an Android phone. Its Reduce Motion and
+  animator-scale-0 paths haven't run on a device.
 - `/begin`'s before-shot is kept until the next `/apply` on that target. After a long edit, the
   screen may have changed for another reason, so `changed` can be noisy; `beforeShot.ageMs` says
   how old the shot was.

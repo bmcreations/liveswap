@@ -161,12 +161,10 @@ enum Liveswap {
             // tokens: this loader has liveswap_token_read, so a patch's view bodies can read a redraw token.
             // uuids: the LC_UUIDs of the app's own images, so the extension can tell whether this is
             // the baseline build its patches are diffed against.
-            // pill: this loader draws liveswap's pill, which it does only over HTTP: the folder a
-            // physical iPhone reads carries no pill. loupe reads it from /status to leave its own off.
-            var drawsPill = false
-            if case .http = source { drawsPill = true }
+            // pill: this loader draws liveswap's pill, from /next or, on a physical iPhone, from the
+            // folder's pill.json. loupe reads it from /status to leave its own off.
             await report(["event": "baseline", "bundle": Bundle.main.bundleIdentifier ?? "", "weakCheck": true, "tokens": true,
-                          "uuids": liveswapBundleUUIDs(), "pill": drawsPill])
+                          "uuids": liveswapBundleUUIDs(), "pill": true])
             // Start from the server's counter, as the Android client does:
             // /next?after=0 answers the last notice at once, which would put a
             // patch published before this launch over a freshly built app.
@@ -214,22 +212,34 @@ enum Liveswap {
             }
         }
 
-        /// `LiveswapFolder`: looks at notice.json every 150 ms and reads it when its date or size
-        /// moved, or while its patch is still arriving.
+        /// `LiveswapFolder`: looks at pill.json and notice.json every 150 ms and reads each when its
+        /// date or size moved, and notice.json also while its patch is still arriving.
         private func runFolder() async {
             guard case .folder(let folder, let launch) = source else { return }
             let notice = folder.appendingPathComponent("notice.json")
+            let pillFile = folder.appendingPathComponent("pill.json")
             let patches = folder.appendingPathComponent("patches", isDirectory: true)
             func size(_ path: String) -> Int? {
                 ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue
             }
-            func stamp() -> String {
-                let a = try? FileManager.default.attributesOfItem(atPath: notice.path)
-                return "\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) \(size(notice.path) ?? -1)"
+            func stamp(_ file: URL) -> String {
+                let a = try? FileManager.default.attributesOfItem(atPath: file.path)
+                return "\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) \(size(file.path) ?? -1)"
             }
             var seq = 0, seen = "", arriving = false
+            var pillSeq = 0, pillSeen = ""
             while true {
-                let now = stamp()
+                // The pill first, as over HTTP: liveswap writes the cleared pill before a patch's
+                // notice, so it is off the screen before the patch lands.
+                let pillNow = stamp(pillFile)
+                if pillNow != pillSeen {
+                    pillSeen = pillNow
+                    if let p = LiveswapFolder.pill(try? Data(contentsOf: pillFile), launch: launch, after: pillSeq) {
+                        pillSeq = p.seq
+                        await LiveswapPillView.show(p.pill)
+                    }
+                }
+                let now = stamp(notice)
                 if now != seen || arriving {
                     seen = now
                     switch LiveswapFolder.check(try? Data(contentsOf: notice), launch: launch, after: seq,
@@ -239,6 +249,8 @@ enum Liveswap {
                     case .apply(let n):
                         arriving = false
                         seq = n["seq"] as! Int
+                        // In case the cleared pill has not reached the phone yet.
+                        await LiveswapPillView.show(nil)
                         await apply(n["name"] as! String, seq: seq, notice: n)
                         continue
                     }
