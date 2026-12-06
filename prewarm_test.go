@@ -101,12 +101,17 @@ func TestRestartWarmsTheThunkForASavedIOSLaunch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A warm runs in the background: wait for it, or give it time to show up when none should.
+		wait := 300 * time.Millisecond
+		if tc.warm {
+			wait = 2 * time.Second
+		}
 		got := ""
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			s2.thunkMu.Lock()
 			got = s2.thunk
 			s2.thunkMu.Unlock()
-			if got != "" || !tc.warm {
+			if got != "" {
 				break
 			}
 		}
