@@ -176,7 +176,7 @@ func (s *Server) handleLaunchSpec(w http.ResponseWriter, r *http.Request) {
 			"reverse": sock,
 		})
 	default:
-		http.Error(w, "platform must be ios-simulator, ios-device, revyl-ios or android", http.StatusBadRequest)
+		http.Error(w, "platform must be "+platformIDs(), http.StatusBadRequest)
 	}
 }
 

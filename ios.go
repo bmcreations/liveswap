@@ -39,10 +39,9 @@ func (a *iosApp) sdk() string {
 	return a.SDK
 }
 
-// sdkFor is the SDK that builds the app for a launch's platform: iphoneos for a physical iPhone.
-func sdkFor(platform string) string {
-	if platform == "ios-device" {
-		return "iphoneos"
+func sdkFor(id string) string {
+	if sdk := platformSDK(id); sdk != "" {
+		return sdk
 	}
 	return iosSDK
 }

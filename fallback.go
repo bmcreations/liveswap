@@ -114,8 +114,8 @@ func (s *Server) noLaunch(target, what string) (string, map[string]any) {
 			"launch it (POST /api/input {\"action\":\"launch\",\"package\":\"<id>\",\"with\":[%q]}), then apply again", what, s.name()), nil
 	}
 	return fmt.Sprintf("%s, and liveswap has no launch through loupe with %q on %s (it has one on %s); launch the app on %s through loupe "+
-			"with liveswap, then apply again (liveswap runs on iOS simulators, physical iPhones and Android only)",
-			what, s.name(), target, strings.Join(others, ", "), target),
+			"with liveswap, then apply again (liveswap runs on %s)",
+			what, s.name(), target, strings.Join(others, ", "), target, platformList()),
 		map[string]any{"launchedOn": others}
 }
 
