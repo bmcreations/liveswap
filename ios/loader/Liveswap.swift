@@ -1106,10 +1106,10 @@ func liveswapBundleUUIDs() -> [String] {
         /// Low, since the droplet is still blank while it spreads and an overshoot reads as a
         /// black bar wobbling.
         static let spreadBounce: CGFloat = 0.12
-        /// The capsule fades in over the droplet while it is still spreading, so the text lands with
-        /// the shape, as going back in the text leaves before the shape moves. After the spread, a
-        /// blank full-width bar showed for about 0.2 s.
-        static let emergeFadeDelay: TimeInterval = 0.38
+        /// The capsule fades in as the droplet reaches about 90% of the pill's width (about 0.5 s
+        /// with `spreadBounce` 0.12), so the text lands with the shape. Earlier, the full-width
+        /// capsule shows around a narrower droplet; later, a blank bar shows before the text.
+        static let emergeFadeDelay: TimeInterval = 0.46
         static let emergeFade: TimeInterval = 0.15
         static let emerge: TimeInterval = spreadDelay + spread
         /// Back in, the same steps reversed: the capsule hands over to the droplet, which narrows to
