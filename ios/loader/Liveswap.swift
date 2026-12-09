@@ -1103,9 +1103,13 @@ func liveswapBundleUUIDs() -> [String] {
         /// The spread starts before the pull has quite settled, so the two read as one motion.
         static let spreadDelay: TimeInterval = 0.28
         static let spread: TimeInterval = 0.42
-        static let spreadBounce: CGFloat = 0.32
-        /// The capsule fades in over the droplet near the end of the spread.
-        static let emergeFadeDelay: TimeInterval = 0.52
+        /// Low, since the droplet is still blank while it spreads and an overshoot reads as a
+        /// black bar wobbling.
+        static let spreadBounce: CGFloat = 0.12
+        /// The capsule fades in over the droplet while it is still spreading, so the text lands with
+        /// the shape, as going back in the text leaves before the shape moves. After the spread, a
+        /// blank full-width bar showed for about 0.2 s.
+        static let emergeFadeDelay: TimeInterval = 0.38
         static let emergeFade: TimeInterval = 0.15
         static let emerge: TimeInterval = spreadDelay + spread
         /// Back in, the same steps reversed: the capsule hands over to the droplet, which narrows to
@@ -1280,6 +1284,9 @@ func liveswapBundleUUIDs() -> [String] {
     /// place while the stand-in draws up inside the island, so the glass between them necks and
     /// pinches off. The droplet then spreads to the pill's width and the capsule fades in over it.
     /// Without an island, the stand-in sits just above the top edge and the droplet comes out of that.
+    /// The stand-in is staged at `path.tight`, inside the island, the same as `reabsorb` does. Staged
+    /// at the island's full rect, its glass faded in during `Motion.warm` as a square-cornered box
+    /// around the island.
     @available(iOS 26, *)
     private static func emerge(_ window: Window) {
         glassRun += 1
@@ -1290,7 +1297,7 @@ func liveswapBundleUUIDs() -> [String] {
         let from = source(in: window)
         let to = capsule.frame
         let path = inkPath(from: from, to: to)
-        UIView.performWithoutAnimation { stage(window, anchor: from, drop: path.seed) }
+        UIView.performWithoutAnimation { stage(window, anchor: path.tight, drop: path.seed) }
         window.isHidden = false
         DispatchQueue.main.asyncAfter(deadline: .now() + Motion.warm) {
             guard run == glassRun else { return }
