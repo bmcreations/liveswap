@@ -483,6 +483,11 @@ a green check and how long the change took to reach the screen, such as "Updated
 less than 0.1 s), and goes after about 1.5 s. A failed apply shows a red "!" and "Edit failed",
 with the error `code` when it is short, for 3 s.
 
+On Android, the ring pauses while the runtime waits for Compose to finish drawing. The ring
+shares the app window, so its own frames would otherwise keep the window busy. The pill stays
+visible. The time on the check measures patch publication to the runtime report. The build
+runs before that interval and the screenshot checks run after it.
+
 loupe owns the transaction (`POST`, `DELETE` and a long-polled `GET` on `/api/transactions`, from
 loupe's `feat/agent-transactions`). liveswap:
 
