@@ -437,3 +437,11 @@ func TestRuntimeShowsThePill(t *testing.T) {
 		t.Errorf("working pill text lost on the way: %s", got)
 	}
 }
+
+func TestRuntimeSpinnerStopsWhileWaitingForQuiet(t *testing.T) {
+	java, classes := buildHostPoll(t)
+	cmd := exec.Command(java, "-cp", classes, "dev.bmcreations.liveswap.HostPoll", "spinner")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("spinner: %v\n%s", err, out)
+	}
+}

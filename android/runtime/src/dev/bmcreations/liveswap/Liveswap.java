@@ -290,6 +290,7 @@ public final class Liveswap {
         }
         long t0 = System.currentTimeMillis();
         final CountDownLatch latch = new CountDownLatch(1);
+        final PillView view = pillView;
         final Handler main = new Handler(Looper.getMainLooper());
         main.post(new Runnable() {
             @Override
@@ -300,6 +301,7 @@ public final class Liveswap {
                 } catch (Throwable t) {
                     Log.e(TAG, "hot reload failed", t);
                 }
+                if (view != null) view.spinner.waiting(true);
                 awaitCommit(context, main, latch);
             }
         });
@@ -307,6 +309,13 @@ public final class Liveswap {
             latch.await(RECOMPOSE_CAP_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
+        } finally {
+            // Stop callbacks from rearming after timeout or interruption. Both changes
+            // to spinner state run on the same queue, even if the UI thread was busy.
+            latch.countDown();
+            if (view != null) main.post(new Runnable() {
+                @Override public void run() { view.spinner.waiting(false); }
+            });
         }
         return System.currentTimeMillis() - t0;
     }

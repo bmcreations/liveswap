@@ -12,6 +12,10 @@ import java.nio.charset.StandardCharsets;
  */
 public final class HostPoll {
     public static void main(String[] args) throws Exception {
+        if ("spinner".equals(args[0])) {
+            checkSpinner();
+            return;
+        }
         final String base = args[0];
         final String target = args.length > 3 ? args[3] : "";
         Poller p = new Poller(base, target, new Poller.Applier() {
@@ -49,5 +53,27 @@ public final class HostPoll {
         p.retryMs = Long.parseLong(args[2]);
         p.poll(Long.parseLong(args[1]));
         System.out.println("DONE seq=" + p.seq);
+    }
+
+    // A spinning ring commits a frame even when the app itself is idle.
+    private static void checkSpinner() {
+        final StringBuilder changes = new StringBuilder();
+        Pill.Spinner ring = new Pill.Spinner() {
+            @Override void spin(boolean on) { changes.append(on ? "+" : "-"); }
+        };
+        ring.working(true);
+        ring.waiting(true);
+        ring.working(true); // a delayed working label arrives during the wait
+        if (!changes.toString().equals("+-")) throw new AssertionError("still drawing: " + changes);
+        ring.waiting(false);
+        ring.waiting(true);
+        ring.working(false); // hidden before the wait ends
+        ring.waiting(false);
+        if (!changes.toString().equals("+-+-")) throw new AssertionError("hidden ring: " + changes);
+        ring.waiting(true);
+        ring.working(true); // first shown during the wait
+        if (!changes.toString().equals("+-+-")) throw new AssertionError("started early: " + changes);
+        ring.waiting(false);
+        if (!changes.toString().equals("+-+-+")) throw new AssertionError("never resumed: " + changes);
     }
 }

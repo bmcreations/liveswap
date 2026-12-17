@@ -133,6 +133,9 @@ final class PillView implements Pill.Shower {
     private LinearLayout pill;
     private GradientDrawable background;
     private Ring ring;
+    final Pill.Spinner spinner = new Pill.Spinner() {
+        @Override void spin(boolean on) { ring.spin(on); }
+    };
     private Badge badge;
     private TextView label;
     private int stroke;
@@ -263,6 +266,7 @@ final class PillView implements Pill.Shower {
     }
 
     private void disappear(final int shown) {
+        spinner.working(false);
         shownState = null;
         shownLine = null;
         area = null;
@@ -421,6 +425,7 @@ final class PillView implements Pill.Shower {
 
     /** Stops every animation and puts the pill back at rest. */
     private void settle() {
+        spinner.working(false);
         for (View v : new View[] {pill, box, label, ring, badge}) {
             v.animate().cancel();
             v.setAlpha(1f);
@@ -450,7 +455,7 @@ final class PillView implements Pill.Shower {
             v.setScaleY(1f);
         }
         ring.setVisibility(working ? View.VISIBLE : View.GONE);
-        ring.spin(working && !still);
+        spinner.working(working && !still);
         badge.setVisibility(working ? View.GONE : View.VISIBLE);
         if (!working) badge.set(p.state.equals("done"));
     }
@@ -616,7 +621,9 @@ final class PillView implements Pill.Shower {
 
         void spin(boolean on) {
             if (on && turn == null) {
-                turn = ObjectAnimator.ofFloat(this, View.ROTATION, 0f, 360f);
+                // Resume at the same angle after waiting for the app to settle.
+                float angle = getRotation() % 360f;
+                turn = ObjectAnimator.ofFloat(this, View.ROTATION, angle, angle + 360f);
                 turn.setDuration(RING_TURN_MS);
                 turn.setRepeatCount(ValueAnimator.INFINITE);
                 turn.setInterpolator(new LinearInterpolator());

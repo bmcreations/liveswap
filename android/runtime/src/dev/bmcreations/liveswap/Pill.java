@@ -20,6 +20,31 @@ final class Pill {
         void show(Pill pill);
     }
 
+    // The ring draws into the same window whose frame commits the runtime observes.
+    // A delayed label change can request motion even after the wait has started.
+    static abstract class Spinner {
+        private boolean working, waiting, spinning;
+
+        final void working(boolean on) {
+            working = on;
+            update();
+        }
+
+        final void waiting(boolean on) {
+            waiting = on;
+            update();
+        }
+
+        private void update() {
+            boolean run = working && !waiting;
+            if (run == spinning) return;
+            spinning = run;
+            spin(run);
+        }
+
+        abstract void spin(boolean on);
+    }
+
     /** "working", "done" or "error". */
     final String state;
     final String text;
