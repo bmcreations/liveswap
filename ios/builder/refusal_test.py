@@ -241,14 +241,14 @@ class WatchExitTest(unittest.TestCase):
         self.assertIn("App/New.swift", r.stderr)
         self.assertNotIn("Pkg/Sources/P.swift", r.stderr)
 
-    def package_snapshot(self, root):
+    def package_snapshot(self, root, source="Sources/Core/Value.swift"):
         def write(rel, body):
             path = os.path.join(self.repo, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 f.write(body)
 
-        src = root + "/Sources/Core/Value.swift"
+        src = root + "/" + source
         write(root + "/Package.swift", "")
         write(src, "public let value = 1\n")
         write("App.SwiftFileList", self.repo + "/App/A.swift\n")
@@ -269,6 +269,81 @@ class WatchExitTest(unittest.TestCase):
         r = self.run_watch("--baseline", "build.log")
         self.assertEqual(r.returncode, 0, r.stderr)
         return src
+
+    def describe(self, *sources, path="Features/Store"):
+        data = {"targets": [{"name": "Core", "path": path, "sources": list(sources)},
+                            {"name": "Unused", "path": "Other", "sources": ["Other.swift"]}]}
+        self.tool("xcrun", 'case "$*" in *"--scratch-path $LIVESWAP_PROJECT/.build/liveswap/"*) ;; '
+                  '*) exit 1 ;; esac\n' + "echo '" + json.dumps(data) + "'")
+
+    def custom_layout(self):
+        self.describe("Views/Value.swift")
+        self.package_snapshot("Packages/Core", "Features/Store/Views/Value.swift")
+        folder = "Packages/Core/Features/Store/Logic"
+        os.makedirs(os.path.join(self.repo, folder))
+        self.edit(folder + "/New.swift")
+        return folder + "/New.swift"
+
+    def test_custom_package_root_and_rebuild_feedback(self):
+        new = self.custom_layout()
+        self.describe("Views/Value.swift", "Logic/New.swift")
+        r = self.run_watch()
+        self.assertEqual(r.returncode, refusal.EXIT, r.stderr)
+        self.assertEqual(json.loads(self.last_line(r))["refused"][0]["file"], new)
+        # Xcode did not compile the predicted addition. Report this once and stop rebuilding.
+        r = self.run_watch("--baseline", "build.log")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("notCompiled", r.stdout)
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.edit(new)
+        self.assertIn("nothing changed", self.run_watch().stderr)
+
+    def test_exclusion_is_cached_until_the_manifest_changes(self):
+        new = self.custom_layout()
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.tool("xcrun", "touch \"$LIVESWAP_PROJECT/called\"; exit 1")
+        self.edit(new)
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "called")))
+        self.describe("Views/Value.swift", "Logic/New.swift")
+        self.edit("Packages/Core/Package.swift")
+        self.assertEqual(self.run_watch().returncode, refusal.EXIT)
+
+    def test_graph_only_custom_package_keeps_watching_the_active_target(self):
+        new = self.custom_layout()
+        self.describe("Views/Value.swift", "Logic/New.swift")
+        self.assertEqual(self.run_watch().returncode, refusal.EXIT)
+        os.remove(os.path.join(self.repo, "0/Core.SwiftFileList"))
+        with open(os.path.join(self.repo, "build.log"), "a") as f:
+            f.write(f"  Core: {self.repo}/Packages/Core\n    Target 'Core' in project 'Core'\n"
+                    "    Target 'CoreProduct' in project 'Core'\n")
+        self.assertIn("missingFileList", self.run_watch("--baseline", "build.log").stdout)
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.edit(new)
+        self.assertIn("in package Core", self.run_watch().stderr)
+
+    def test_unavailable_swiftpm_reports_and_retries_without_a_rebuild_loop(self):
+        new = self.custom_layout()
+        self.tool("xcrun", "echo 'private compiler output' >&2; exit 1")
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("SwiftPM", r.stderr)
+        self.assertNotIn("private compiler output", r.stderr + r.stdout)
+        self.assertEqual(json.loads(self.last_line(r))["discovery"],
+                         {"reason": "swiftPMUnavailable", "files": 1, "cause": "commandFailed"})
+        self.tool("xcrun", 'touch "$LIVESWAP_PROJECT/called"; exit 1')
+        self.assertIn("SwiftPM", self.run_watch().stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "called")))
+        self.describe("Views/Value.swift", "Logic/New.swift")
+        self.edit("Packages/Core/Package.swift")
+        self.assertEqual(self.run_watch().returncode, refusal.EXIT)
+        with open(os.path.join(self.repo, "0/Core.SwiftFileList"), "a") as f:
+            f.write(os.path.join(self.repo, new) + "\n")
+        r = self.run_watch("--baseline", "build.log")
+        self.assertNotIn("notCompiled", r.stdout)
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.edit(new)
+        self.assertIn("in package Core", self.run_watch().stderr)
 
     def test_incremental_package_snapshot(self):
         src = self.package_snapshot("Packages/Core")
@@ -292,6 +367,7 @@ class WatchExitTest(unittest.TestCase):
 
     def test_resolved_package_and_target_when_manifest_or_list_is_unavailable(self):
         src = self.package_snapshot("Packages/Core")
+        self.describe("Value.swift", path="Sources/Core")
         with open(os.path.join(self.repo, "build.log"), "a") as f:
             f.write(f"Resolved source packages:\n  Core: {self.repo}/Packages/Core\n"
                     f"  Unused: {self.repo}/Unused\n\n    Target 'Core' in project 'Core'\n")
@@ -326,6 +402,10 @@ class WatchExitTest(unittest.TestCase):
                     ".build/checkouts/P.swift", "DerivedData/P.swift", "SourcePackages/checkouts/P.swift"):
             self.edit(rel)
         self.assertIn("nothing changed since the baseline build", self.run_watch().stderr)
+        self.describe("Value.swift", path="Sources/Core")
+        self.edit("Packages/Core/Sources/Core/Ignored.swift")
+        self.assertIn("nothing changed", self.run_watch().stderr)
+        self.describe("Value.swift", "New.swift", path="Sources/Core")
         self.edit("Packages/Core/Sources/Core/New.swift")
         r = self.run_watch()
         self.assertEqual(r.returncode, refusal.EXIT, r.stderr)

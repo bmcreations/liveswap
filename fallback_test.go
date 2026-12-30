@@ -151,6 +151,67 @@ func TestAndroidFallbackStopsTheAppBeforeLaunching(t *testing.T) {
 	}
 }
 
+func TestPackageDiscoveryDiagnostic(t *testing.T) {
+	for _, reason := range []string{"swiftPMUnavailable", "notCompiled", "missingFileList", "confirmed"} {
+		t.Run(reason, func(t *testing.T) {
+			g := fallbackRig(t, t.TempDir(), "ios-simulator", "baseline")
+			notice := fmt.Sprintf(`"discovery":{"reason":%q,"files":1,"raw":"/private/App.swift","cause":"timeout","predicted":2}`, reason)
+			if reason == "swiftPMUnavailable" {
+				g.s.cfg.BuildCmd = writeBuilder(t, "echo 'private compiler output' >&2\necho '{"+notice+"}'\nexit 1")
+			} else {
+				app := filepath.Join(t.TempDir(), "app.zip")
+				if err := os.WriteFile(app, []byte("zipbytes"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				g.s.cfg.BuildCmd = writeBuilder(t, fmt.Sprintf(`if [ "$LIVESWAP_REBUILD" = 1 ]; then
+  echo '{"install":%q,%s}'
+  exit 0
+fi
+echo '{"refused":[{"file":"private.swift","reason":"added in package Core"}]}'
+exit 3`, app, notice))
+			}
+			defer g.app(t, patchOK)()
+			waitPolling(t, g)
+			code, out := post(t, g, "sim:A")
+			d, _ := out["discovery"].(map[string]any)
+			if d["reason"] != reason || d["raw"] != nil || d["files"] != float64(1) {
+				t.Fatalf("%d %v", code, out)
+			}
+			row := readApplies(t, g)[0]
+			if row["discovery"].(map[string]any)["reason"] != reason {
+				t.Fatal(row)
+			}
+			if reason == "confirmed" {
+				if code != 200 || d["report"] != nil {
+					t.Fatal(out)
+				}
+				return
+			}
+			if code != 422 || d["next"] == nil {
+				t.Fatal(out)
+			}
+			if reason == "swiftPMUnavailable" && d["cause"] != "timeout" || d["predicted"] != float64(2) {
+				t.Fatal(d)
+			}
+			if reason != "swiftPMUnavailable" && (out["state"] != "reset" || g.s.rebuildPendingOn(g.s.targetEntry("sim:A"))) {
+				t.Fatalf("the new baseline must match the relaunched app: %v", out)
+			}
+			name, _ := d["report"].(string)
+			if got := row["discovery"].(map[string]any)["report"]; got != filepath.Base(name) {
+				t.Fatalf("trace report = %v, want basename only", got)
+			}
+			b, err := os.ReadFile(name)
+			if err != nil || !json.Valid(b) || !strings.Contains(string(b), reason) ||
+				strings.Contains(string(b), "private") || strings.Contains(string(b), name) {
+				t.Fatalf("%v %s", err, b)
+			}
+			if fi, _ := os.Stat(name); fi.Mode().Perm() != 0600 {
+				t.Fatal(fi.Mode())
+			}
+		})
+	}
+}
+
 func TestACompileErrorIsNotARefusal(t *testing.T) {
 	dir := t.TempDir()
 	g := fallbackRig(t, dir, "ios-simulator", "baseline")
