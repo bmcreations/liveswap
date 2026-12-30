@@ -61,7 +61,7 @@ flowchart TD
     A["baseline.sh: Debug build with -enable-implicit-dynamic and -enable-private-imports"] --> B["flags.sh: patch flags from the build log, snapshot of the compiled sources"]
     B --> C["Launch through loupe with the loader in DYLD_INSERT_LIBRARIES"]
     C --> D["POST /apply: watch.py --once compares each source with its snapshot"]
-    D -->|"changed package file or deleted file"| R["exit 3 with refused: rebuild fallback"]
+    D -->|"changed package file, deleted file or added target or package file"| R["exit 3 with refused: rebuild fallback"]
     D --> E["liveswap-thunk on each changed file in the app module"]
     E -->|"exit 2"| R
     E -->|"exit 65"| X["compile error: 422 buildFailed"]
