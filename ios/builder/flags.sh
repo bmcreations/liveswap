@@ -19,13 +19,11 @@ sdk=${LIVESWAP_SDK:-iphoneos}
 cd "${LIVESWAP_PROJECT:-.}"
 mkdir -p .build/liveswap
 out=.build/liveswap/flags-$sdk.txt
-# A build with nothing to recompile logs no swiftc line. Its sources are the ones the last
-# baseline compiled, so that baseline's flags and snapshot still hold. The kept patches don't: the
-# app this build installs carries none of them, as after watch.py --baseline.
+# Xcode can relink a changed package without recompiling the app. Reuse the app's
+# flags in that case, but snapshot the sources that went into the new build.
 if ! grep -q -- "swiftc -module-name $LIVESWAP_MODULE " "$log"; then
   if [ -s "$out" ] && [ -d ".build/liveswap/baseline-$sdk" ]; then
-    rm -rf ".build/liveswap/patched-$sdk"
-    echo "flags.sh: the build compiled nothing for $LIVESWAP_MODULE; keeping $out and its snapshot"
+    LIVESWAP_PROJECT=$PWD LIVESWAP_SDK=$sdk python3 "$here/watch.py" --baseline "$log" --reuse-app
     exit 0
   fi
   echo "flags.sh: no swiftc line for module $LIVESWAP_MODULE in $log, and no earlier $out;" \

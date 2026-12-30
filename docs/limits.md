@@ -26,7 +26,10 @@
   This needs loupe v0.7.0 or later, for its launch args and tunnel. An edit that needs a rebuild
   answers 409 `needsUpload` instead of falling back, since liveswap doesn't reinstall the app there.
 - iOS patches replace function and computed-property bodies. The builder refuses a change to a
-  stored property, type, signature, conformance or initializer, or to a file in a Swift package.
+  stored property, type, signature, conformance or initializer, to a Swift file added to the app
+  target, or to a file added, edited or deleted in a local Swift package. The builder doesn't edit
+  the Xcode project. A file that isn't a target member is ignored, and a call to it fails with a
+  hint to add it to the target.
 - On Android the builder refuses a change to a class initializer, such as a top-level or companion
   `val`. An edit inside the composable that owns a `remember` resets that state.
 - A refused edit falls back to the app's incremental build, an install and a relaunch: 4 to 7 s on

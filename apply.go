@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -100,7 +101,9 @@ func (s *Server) execBuild(ctx context.Context, sp buildSpec, st *targetLaunch, 
 				return &buildResult{output: out}, re
 			}
 		}
-		return &buildResult{output: out}, fmt.Errorf("build failed: %v", err)
+		var failure map[string]any
+		_ = json.Unmarshal([]byte(last), &failure)
+		return &buildResult{notice: failure, output: out}, fmt.Errorf("build failed: %v", err)
 	}
 	n := map[string]any{}
 	if json.Unmarshal([]byte(last), &n) != nil {
@@ -113,6 +116,56 @@ func (s *Server) execBuild(ctx context.Context, sp buildSpec, st *targetLaunch, 
 		go s.holder.hold(files)
 	}
 	return &buildResult{notice: n, output: out}, nil
+}
+
+// Only fixed messages and counts go into a shareable report. The builder's output,
+// refusal paths, device, launch record and the report's own path belong to this host.
+func (s *Server) packageDiscovery(m, notice map[string]any) string {
+	raw, _ := notice["discovery"].(map[string]any)
+	reason, _ := raw["reason"].(string)
+	files, ok := raw["files"].(float64)
+	if !ok || files < 0 || files != float64(int(files)) {
+		return ""
+	}
+	d := map[string]any{"reason": reason, "files": files}
+	if n, ok := raw["predicted"].(float64); ok && n >= files && n == float64(int(n)) {
+		d["predicted"] = n
+	}
+	switch reason {
+	case "confirmed":
+		m["discovery"] = d
+		return reason
+	case "swiftPMUnavailable":
+		switch cause, _ := raw["cause"].(string); cause {
+		case "timeout", "commandFailed", "invalidDescription", "missingTarget", "invalidTarget":
+			d["cause"] = cause
+		}
+		d["next"] = "SwiftPM could not check package membership. Run swift package describe in the affected package and retry."
+	case "notCompiled":
+		d["next"] = "SwiftPM listed new sources that Xcode did not compile. Check the active scheme and package target, then rebuild."
+	case "missingFileList":
+		d["next"] = "The build omitted the package source list. Run a clean baseline build to verify the new sources."
+	default:
+		return ""
+	}
+	m["discovery"] = d
+	b, _ := json.MarshalIndent(map[string]any{"schemaVersion": 1, "kind": "swiftPackageDiscovery", "discovery": d}, "", "  ")
+	f, err := os.CreateTemp(s.cfg.DataDir, "package-discovery-*.json")
+	if err == nil {
+		_, err = f.Write(append(b, '\n'))
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			d["report"] = f.Name()
+		} else {
+			os.Remove(f.Name())
+		}
+	}
+	if err != nil {
+		d["reportError"] = "could not save the local diagnostic report"
+	}
+	return reason
 }
 
 func tail(s string, n int) string {
@@ -393,6 +446,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		a.br, a.buildMs = br, time.Since(buildStart).Milliseconds()
 		if err != nil {
 			m := map[string]any{"ok": false, "code": "buildFailed", "error": err.Error(), "output": br.output, "buildMs": a.buildMs, "seq": a.seq}
+			s.packageDiscovery(m, br.notice)
 			if errors.As(err, &refused) {
 				if fallback {
 					return a, false
@@ -486,9 +540,16 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 // the compiler output and the report body stay out; the response carries those.
 func (s *Server) traceApply(start time.Time, target string, status int, m map[string]any) {
 	row := map[string]any{"t": start.UTC().Format(time.RFC3339Nano), "target": target, "status": status}
-	for _, k := range []string{"code", "seq", "prewarmWaitMs", "buildMs", "applyMs", "uiMs", "compareMs", "totalMs", "changed", "beforeLate", "autolinkRetry", "timings", "settle", "fallback", "rebuild", "reason", "pid"} {
+	for _, k := range []string{"code", "seq", "prewarmWaitMs", "buildMs", "applyMs", "uiMs", "compareMs", "totalMs", "changed", "beforeLate", "autolinkRetry", "timings", "settle", "fallback", "rebuild", "reason", "pid", "discovery"} {
 		if v, ok := m[k]; ok {
 			row[k] = v
+		}
+	}
+	if discovery, ok := row["discovery"].(map[string]any); ok {
+		if name, ok := discovery["report"].(string); ok {
+			d := maps.Clone(discovery)
+			d["report"] = filepath.Base(name)
+			row["discovery"] = d
 		}
 	}
 	if b, ok := m["build"].(map[string]any); ok {

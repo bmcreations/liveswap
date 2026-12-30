@@ -51,15 +51,24 @@ module and sends the lists as the notice's `types` and `digests`, merging a type
 files into one digest. The loader uses them to refresh UIKit screens (see "[When the screenshot is
 taken](uikit-refresh.md)").
 
-`watch.py` drives it. `watch.py --baseline <log>` (run by `flags.sh`) copies every source file the
-log's `SwiftFileList`s name, plus every `.swift` under a top-level directory with a
-`Package.swift`, into `.build/liveswap/baseline-<sdk>` with each file's module. Package files are
-taken from the tree, not the log, because an incremental build skips up-to-date packages. Run it
-right after the build, since an edit made in between counts as baseline. A build then compares
-each file with its copy and runs `liveswap-thunk` on every changed file in the app module. A changed package
-file, a deleted file, or a thunk refusal is a refusal: exit 3 with the `refused` list (see
-"[Builder contract](../reference.md#builder-contract)"), which starts the rebuild fallback. If another changed file fails to compile,
-the build fails with that error instead and nothing falls back. The patch covers
+`watch.py` drives it. `watch.py --baseline <log>` (run by `flags.sh`) copies every source file
+the log's `SwiftFileList`s name into `.build/liveswap/baseline-<sdk>` with each file's module. It
+adds the files of each local package target the build used, including a package outside the
+project folder. An incremental build skips up-to-date packages, so those lists come from the
+build description's `PACKAGE-TARGET` entries. If the description is missing or unreadable or
+a list is missing, the log's resolved packages are matched against its active targets, so an unused
+package is never watched. The app target's Compile Sources and synchronized folders go to
+`target.json`. When a build only relinks a package, the log has no compiler line for the app.
+`flags.sh` then keeps the app's flags and the app's baseline entries, and re-snapshots the
+sources with `--baseline --reuse-app`. Run it right after the build, since an edit made in between
+counts as baseline.
+
+A build then compares each file with its copy and runs `liveswap-thunk` on every changed file in
+the app module. A changed package file, a deleted file, a Swift file added to the app target or to
+a used package, or a thunk refusal is a refusal. It exits 3 with the `refused` list (see
+"[Builder contract](../reference.md#builder-contract)"), which starts the rebuild fallback. If
+another changed file fails to compile, the build fails with that error instead and nothing falls
+back. The patch covers
 every change since the baseline, so a relaunched app catches up in one patch. `watch.py` keeps
 the files each published patch covered in `.build/liveswap/patched-<sdk>/<seq>`, and passes
 `liveswap-thunk` the copies from the last patch the app reported applied (`LIVESWAP_APPLIED`) and every

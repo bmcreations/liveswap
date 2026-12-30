@@ -236,6 +236,8 @@ func (s *Server) fullBuild(st *targetLaunch, target string, from http.Header, wh
 		// still diff against the build on the device.
 		return fail(422, "rebuildFailed", err.Error(), map[string]any{"output": br.output})
 	}
+	discovery := s.packageDiscovery(m, br.notice)
+	delete(br.notice, "discovery")
 	m["build"] = br.notice
 	file, _ := br.notice["install"].(string)
 	if file == "" {
@@ -286,8 +288,14 @@ func (s *Server) fullBuild(st *targetLaunch, target string, from http.Header, wh
 			s.cfg.RelaunchTimeout, s.name()), nil)
 	}
 	s.setRebuildPending(st, false)
-	m["ok"] = true
 	m["state"] = "reset"
+	if discovery == "notCompiled" {
+		return fail(422, "packageSourceMissing", "the app relaunched, but Xcode did not compile the new package sources", nil)
+	}
+	if discovery == "missingFileList" {
+		return fail(422, "packageSourceUnverified", "the app relaunched, but liveswap could not verify the new package sources", nil)
+	}
+	m["ok"] = true
 	if kind == "bootstrap" {
 		m["note"] = "liveswap had no build of this app to patch against, so this apply built it with liveswap's flags " +
 			"(ios/builder/baseline.sh), installed it and relaunched it. The build includes your edit; in-memory state " +

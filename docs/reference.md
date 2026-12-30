@@ -378,6 +378,8 @@ its own. The extension has no claim logic. One apply runs at a time.
 | 409 | `rebuildPending` | With the fallback off: the last fallback built the app but didn't finish installing or launching it |
 | 422 | `buildFailed` | `output` has the compiler output; nothing was published. With the fallback off, a refused edit lands here too, with `refused` |
 | 422 | `rebuildFailed` | The fallback's full build failed; `output` has its output, and the app and the baseline are unchanged |
+| 422 | `packageSourceMissing` | The rebuild relaunched the app, but Xcode did not compile a new package source SwiftPM lists. The baseline matches the running app. `discovery.next` says what to check |
+| 422 | `packageSourceUnverified` | The rebuild relaunched the app, but the build left no source list for the package, so liveswap can't confirm the new source |
 | 502 | `installFailed`, `launchFailed` | Loupe refused the fallback's install or launch |
 | 502 | `loupeError` | The patch is on the device, the screenshot or tree read failed |
 | 504 | `noReport` | The app sent no report for this seq |
@@ -423,6 +425,7 @@ A 200 from the [rebuild fallback](#rebuild-fallback) has the screenshot and UI t
 | --- | --- |
 | `fallback` | `"rebuild"`, or `"bootstrap"` for a first iOS apply in project mode |
 | `refused` | Each refused edit's `file`, `line` and `reason` |
+| `discovery` | When iOS checked a local package's new sources, `reason` and the number of `files` checked. See [Package discovery](#package-discovery-ios) |
 | `reason` | The first refusal, as `file:line: reason` |
 | `pid` | The new process |
 | `rebuild` | `buildMs`, `installMs` and `launchMs` of the full build, install and launch |
@@ -431,8 +434,8 @@ A 200 from the [rebuild fallback](#rebuild-fallback) has the screenshot and UI t
 | `start` | The new process's start report |
 | `state`, `note` | `state` is `"reset"`: navigation, `@State` and `remember` values and scroll positions are gone |
 
-An error carries `code` and the fields its row in the status table names: `error`, `output`, `refused`
-or `report`.
+An error carries `code` and the fields its row in the status table names. An unresolved package
+check also carries `discovery`, with a next step and the path to a local diagnostic report.
 
 ## `POST /begin?target=<loupe target id>`
 
@@ -690,6 +693,30 @@ javap stubbed; it has not run on a device.
 | `liveswap-thunk` | 2 | `PATH:LINE: error: <reason>` on stderr | Refused |
 | `liveswap-thunk` | 64 | | Usage error |
 | `liveswap-thunk` | 65 | The parser's `PATH:LINE: error:` lines | `CURRENT` doesn't parse; `watch.py` reports a compile error, not a refusal |
+
+### Package discovery (iOS)
+
+For a custom target layout or a package the build log names only through its target graph,
+the builder runs `swift package describe` to get the target roots and the files left after
+`sources:` and `exclude:`. A target under `Sources/<Target>` with a compiler file list skips
+this step. The command has a 10 second timeout and a scratch directory under `.build/liveswap`.
+
+The builder checks membership when a new Swift file appears in a watched folder or
+`Package.swift` changes. Only listed files trigger the rebuild. A failed check gives
+`buildFailed` with `discovery.reason` set to `swiftPMUnavailable`. Run `swift package describe`
+in the package and retry. The builder remembers the failure for 30 seconds unless the
+candidate files or manifest change.
+
+After the rebuild the builder compares the `predicted` files with Xcode's compiled lists.
+`confirmed` means every one was compiled. `notCompiled` means SwiftPM lists a file Xcode
+skipped. Check the active scheme and target. `missingFileList` means the build left no list
+to compare. On a mismatch, `files` counts the unconfirmed files.
+
+Unresolved cases write `package-discovery-*.json` (mode 0600) in the data directory. It holds
+the schema version, kind, reason, counts, optional cause and next step. It has no source,
+paths, module or file names, or compiler output. Liveswap uploads nothing. The `/apply`
+response names the report in `discovery.report`. The local `applies.jsonl` log records only
+the file name for that field.
 
 ### Notice fields
 

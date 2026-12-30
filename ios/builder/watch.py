@@ -20,8 +20,10 @@
 #                     recorded, zip the .app and print {"app", "install", "buildMs"} as the last
 #                     stdout line. liveswap installs the zip through loupe.
 # Each patch covers every change since the baseline, so a relaunched app catches up in one patch.
-# An edit liveswap-thunk can't swap (a stored property, a signature, a new type), one in a package
-# and a deleted file are refused: the build exits 3 and its last stdout line is
+# An edit liveswap-thunk can't swap (a stored property, a signature, a new type), one in a package,
+# a deleted file and a Swift file added to the app target (in its Sources phase or a synchronized
+# folder) and one added to a used local package are refused: the build exits 3 and its last stdout
+# line is
 # {"refused": [{"file", "line", "reason"}]}, which liveswap answers by rebuilding the app. It does
 # so only when every failure is a refusal; any other error exits 1.
 import glob, hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
@@ -82,10 +84,14 @@ def ms():
     return int(time.time() * 1000)
 
 
-def driver_argv(seq, out, sources):
+def swift_flags():
     flags = open(FLAGS).read().split("\n")
     # xcrun names the SDK by its real path; a symlinked one in the flags loads every module map twice.
-    flags = [os.path.realpath(f) if f.endswith(".sdk") else f for f in flags if f]
+    return [os.path.realpath(f) if f.endswith(".sdk") else f for f in flags if f]
+
+
+def driver_argv(seq, out, sources):
+    flags = swift_flags()
     # On a simulator the patch leaves the app's symbols undefined and dyld binds them by name to
     # <module>.debug.dylib, which the process has already loaded. Not reading that 233 MB dylib takes
     # 80-100 ms off the link. ld warns that dynamic_lookup is deprecated on iOS-simulator. A device
@@ -274,45 +280,333 @@ def compile_patch(seq, out, sources):
     return None
 
 
+def project_sources(pbx, target):
+    """Read the app target's Compile Sources and synchronized folders."""
+    result = subprocess.run(["plutil", "-convert", "json", "-o", "-", pbx], capture_output=True, check=True)
+    objects = json.loads(result.stdout)["objects"]
+    app = next((o for o in objects.values() if o["isa"] == "PBXNativeTarget"
+                and o["name"] == target), {})
+    parents = {child: key for key, obj in objects.items() for child in obj.get("children", [])}
+
+    def path(key):
+        obj = objects[key]
+        base = os.path.dirname(os.path.dirname(pbx))
+        if obj.get("sourceTree", "<group>") == "<group>" and key in parents:
+            base = path(parents[key])
+        return os.path.join(base, obj.get("path", ""))
+
+    files, folders = [], {}
+    for phase in app.get("buildPhases", []):
+        if objects[phase]["isa"] == "PBXSourcesBuildPhase":
+            for build in objects[phase]["files"]:
+                ref = objects[build].get("fileRef")
+                if ref in objects:
+                    files.append(path(ref))
+    for key in app.get("fileSystemSynchronizedGroups", []):
+        folders[path(key)] = [name for k in objects[key].get("exceptions", [])
+                              if objects.get(objects[k].get("target"), {}).get("name") == target
+                              for name in objects[k].get("membershipExceptions", [])]
+    return files, folders
+
+
+SKIP = {"build", ".build", "DerivedData", "Pods", "SourcePackages"}
+
+
+def folder_sources(folder, excluded):
+    """Only walk source roots selected by Xcode, never links or dependency checkouts."""
+    if os.path.islink(folder):
+        return
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP
+                   and os.path.join(root, d) not in excluded]
+        for name in names:
+            if name.endswith(".swift"):
+                file = os.path.join(root, name)
+                if file not in excluded and not os.path.islink(file):
+                    yield os.path.relpath(file, REPO)
+
+
+def unlisted_sources(info, modules):
+    """Cache membership at snapshot time. Synchronized folders can change without a project edit."""
+    pbx = os.path.join(info["project"], "project.pbxproj")
+    files, folders = [], info.get("folders", {})
+    if info["project"] and os.path.isfile(pbx):
+        stamp = os.stat(pbx).st_mtime_ns
+        if info.get("stamp") != stamp:
+            try:
+                files, folders = project_sources(pbx, info["target"])
+            except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+                pass
+            else:
+                info.update(stamp=stamp, folders=folders)
+    sources = set()
+    for file in files:
+        if file.endswith(".swift") and os.path.isfile(file):
+            rel = os.path.relpath(os.path.realpath(file), REPO)
+            if not rel.startswith(("../", ".build/")):
+                sources.add(rel)
+    for folder, exceptions in folders.items():
+        if os.path.islink(folder):
+            continue
+        folder = os.path.realpath(folder)
+        if not os.path.relpath(folder, REPO).startswith("../"):
+            sources.update(folder_sources(folder, {os.path.join(folder, e) for e in exceptions}))
+    return sources.difference(modules)
+
+
+def app_inputs():
+    path = os.path.join(BASELINE, "target.json")
+    if os.path.isfile(path):
+        return json.load(open(path))
+    # Baselines made before target information was recorded.
+    projects = glob.glob(os.path.join(REPO, "*.xcodeproj"))
+    return {"project": projects[0] if len(projects) == 1 else "", "target": APP_MODULE}
+
+
+def package_lists(manifest):
+    # Incremental builds omit the swiftc line for up-to-date packages. Only use lists
+    # referenced by this build, as DerivedData can contain lists from earlier schemes.
+    if not manifest:
+        return
+    try:
+        commands = json.load(open(manifest))["commands"]
+        for key, cmd in commands.items():
+            if "PACKAGE-TARGET:" in key and cmd["tool"] == "auxiliary-file":
+                for path in cmd["outputs"]:
+                    if path.endswith(".SwiftFileList") and os.path.isfile(path):
+                        yield path
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+
+
+def baseline_source(base, rel):
+    # Keep a sibling package's ../ paths out of the snapshot's destination paths.
+    if rel.startswith("../"):
+        return os.path.join(base, "external", hashlib.sha256(rel.encode()).hexdigest())
+    return os.path.join(base, "src", rel)
+
+
+def describe_package(root, modules, inferred=()):
+    """SwiftPM knows a custom target's root and which files survive sources: and exclude:."""
+    try:
+        scratch = os.path.join(BASE, "swiftpm", hashlib.sha256(root.encode()).hexdigest())
+        result = subprocess.run(["xcrun", "swift", "package", "--scratch-path", scratch, "--disable-automatic-resolution",
+                                 "describe", "--type", "json"], cwd=root, capture_output=True,
+                                check=True, timeout=10)
+        folders, members = {}, {}
+        for target in json.loads(result.stdout)["targets"]:
+            module = target.get("c99name", target["name"])
+            # The graph can also name products. Only require actual compiler modules.
+            if module not in modules and target["name"] not in inferred:
+                continue
+            if target.get("type") == "test":
+                continue
+            folder = os.path.realpath(os.path.join(root, target["path"]))
+            if os.path.commonpath([root, folder]) != root or not os.path.isdir(folder):
+                return {}, {}, "invalidTarget"
+            folders[module] = folder
+            for source in target["sources"]:
+                members[os.path.relpath(os.path.join(folder, source), REPO)] = module
+        if not folders or set(modules).difference(folders):
+            return {}, {}, "missingTarget"
+        return folders, members, None
+    except subprocess.TimeoutExpired:
+        return {}, {}, "timeout"
+    except (OSError, subprocess.CalledProcessError):
+        return {}, {}, "commandFailed"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}, {}, "invalidDescription"
+
+
+def manifest_stamp(root):
+    try:
+        return os.stat(os.path.join(root, "Package.swift")).st_mtime_ns
+    except OSError:
+        return None
+
+
+def candidates(folders, modules):
+    return {rel for folder in folders for rel in folder_sources(folder, set())
+            if rel not in modules and os.path.basename(rel) != "Package.swift"}
+
+
+def package_additions(info, modules, errors):
+    """Only pay for SwiftPM again when a target gains a file or its manifest changes."""
+    additions = {}
+    # Snapshots made before SwiftPM membership was cached.
+    for folder, module in info.get("packages", {}).items():
+        for rel in candidates([folder], modules):
+            additions[rel] = module
+    dirty = False
+    for root, layout in info.get("layouts", {}).items():
+        paths = candidates(layout["folders"], modules)
+        stamp = manifest_stamp(root)
+        changed = stamp != layout["stamp"]
+        pending = layout["pending"]
+        if changed or paths.difference(layout["seen"]) or pending.keys() - paths:
+            # Bound repeat timeouts without permanently caching a transient tool failure.
+            failed = layout.get("failed", {})
+            if (failed.get("stamp") == stamp and failed.get("paths") == sorted(paths)
+                    and time.time() < failed["retry"]):
+                cause = failed["cause"]
+            else:
+                targets, members, cause = describe_package(root, layout["modules"])
+                dirty = True
+                if cause:
+                    layout["failed"] = dict(stamp=stamp, paths=sorted(paths), cause=cause, retry=time.time() + 30)
+            if cause:
+                errors.append(f"{os.path.relpath(root, REPO)}: error: SwiftPM could not check target "
+                              "membership. Run swift package describe in the package and retry.")
+                print(json.dumps({"discovery": {"reason": "swiftPMUnavailable", "cause": cause,
+                                                "files": len(paths.difference(layout["seen"]))}}))
+                continue
+            layout.pop("failed", None)
+            folders = sorted(set(targets.values()))
+            paths = candidates(folders, modules)
+            # A rebuild may deliberately omit a SwiftPM source. Don't retry it until
+            # the manifest changes, even when an unrelated file appears.
+            new = paths if changed else paths.difference(layout["seen"]) | (paths & pending.keys())
+            pending = {rel: members[rel] for rel in new if rel in members}
+            layout.update(folders=folders, stamp=stamp, seen=sorted(paths), pending=pending)
+        additions.update(pending)
+    if dirty:
+        with tempfile.NamedTemporaryFile(mode="w", dir=BASELINE, delete=False) as f:
+            json.dump(info, f)
+        os.replace(f.name, os.path.join(BASELINE, "target.json"))
+    return additions
+
+
 def snapshot(log):
     """Copy every repo source file the build in `log` compiled into BASELINE, with its module.
 
     Run it right after the build: an edit made in between is missing from the running app but would
     count as baseline here.
     """
-    files = {}
+    files, extra, lists, packages, custom = {}, set(), {}, {}, set()
+    manifest, resolved, targets = None, {}, []
+    driver = info = None
+    directory = REPO
     for line in open(log, errors="replace"):
-        m = re.search(r"\bswiftc -module-name (\S+) .*?@(\S+\.SwiftFileList)", line)
+        local = re.match(r"^  ([^:]+): (/.*)$", line)
+        if local:
+            resolved[local[1]] = os.path.realpath(local[2])
+        target = re.match(r"^    Target '(.+?)' in project '(.+?)'", line)
+        if target:
+            targets.append(target.groups())
+        if line.startswith("Build description path: "):
+            manifest = os.path.join(line.split(": ", 1)[1].strip(), "manifest.json")
+        if line.startswith("SwiftDriver "):
+            driver = re.search(r"in target '(.+?)' from project '(.+?)'", line)
+        if driver and line.startswith("    cd "):
+            directory = line.strip()[3:].replace("\\ ", " ")
+        m = re.search(r"\bswiftc (?:-parse-as-library )?-module-name (\S+) .*?@((?:\\ |\S)+\.SwiftFileList)", line)
         if not m:
             continue
         module, lst = m.group(1), m.group(2).replace("\\ ", " ")
+        if module == APP_MODULE and driver:
+            info = {"project": os.path.join(directory, driver[2] + ".xcodeproj"), "target": driver[1]}
+        lists[lst] = module
+    for lst in package_lists(manifest):
+        lists.setdefault(lst, os.path.basename(lst).split(".")[0])
+    for lst, module in lists.items():
         for f in open(lst).read().split("\n"):
             # The list escapes spaces in paths with a backslash.
             if not f.strip():
                 continue
             f = os.path.realpath(f.strip().replace("\\ ", " "))
             rel = os.path.relpath(f, REPO)
-            if not rel.startswith(("..", ".build/")):
-                files[rel] = module
+            if module == APP_MODULE:
+                if rel.startswith(("..", ".build/")):
+                    extra.add(f)
+                    continue
+            elif SKIP.intersection(rel.split(os.sep)):
+                continue
+            else:
+                root = os.path.dirname(f)
+                while root != os.path.dirname(root) and not os.path.isfile(os.path.join(root, "Package.swift")):
+                    root = os.path.dirname(root)
+                if root != os.path.dirname(root):
+                    parts = os.path.relpath(f, root).split(os.sep)
+                    if parts[0] == "Tests":
+                        continue
+                    packages.setdefault(root, set()).add(module)
+                    if len(parts) < 3 or parts[:2] != ["Sources", module]:
+                        custom.add(root)
+                elif rel.startswith("../"):
+                    continue
+            files[rel] = module
+    if "--reuse-app" in argv:
+        # The app's compiler command is absent on a package-only relink.
+        info = app_inputs()
+        info.pop("stamp", None)
+        extra.update(info.get("extra", []))
+        previous = json.load(open(os.path.join(BASELINE, "modules.json")))
+        files.update((rel, mod) for rel, mod in previous.items() if mod == APP_MODULE)
     if APP_MODULE not in files.values():
         sys.exit(f"watch.py: no {APP_MODULE} file list in {log}")
-    # A local package's files, so an edit to one is refused rather than missed. An incremental build
-    # doesn't recompile up-to-date packages, so their file lists may be absent from the log: take
-    # every .swift under each top-level directory with a Package.swift instead.
-    for d in sorted(os.listdir(REPO)):
-        if not os.path.isfile(os.path.join(REPO, d, "Package.swift")):
+    # Validate predictions against Xcode's own lists before inferring anything
+    # from SwiftPM. A graph-only snapshot cannot prove a source was compiled.
+    previous = app_inputs().get("layouts", {})
+    predicted = {rel: module for layout in previous.values() for rel, module in layout["pending"].items()
+                 if os.path.isfile(os.path.join(REPO, rel))}
+    if predicted:
+        missed = [module for rel, module in predicted.items() if files.get(rel) != module]
+        reason = "notCompiled" if missed else "confirmed"
+        if set(missed).difference(files.values()):
+            reason = "missingFileList"
+        print(json.dumps({"discovery": {"reason": reason, "files": len(missed) or len(predicted),
+                                        "predicted": len(predicted)}}))
+
+    # Without a usable list, only consider local packages in the active target graph.
+    inferred = {}
+    for target, project in targets:
+        root = resolved.get(project)
+        if not root or target in packages.get(root, ()) or SKIP.intersection(os.path.relpath(root, REPO).split(os.sep)):
             continue
-        for root, dirs, names in os.walk(os.path.join(REPO, d)):
-            dirs[:] = [x for x in dirs if not x.startswith(".")]
-            for n in names:
-                if n.endswith(".swift") and n != "Package.swift":
-                    files.setdefault(os.path.relpath(os.path.join(root, n), REPO), d)
+        if os.path.isfile(os.path.join(root, "Package.swift")):
+            inferred.setdefault(root, set()).add(target)
+
+    layouts = {}
+    for root in packages.keys() | inferred.keys():
+        active = packages.get(root, set())
+        missing = inferred.get(root, set())
+        # A conventional layout needs no subprocess until a candidate appears.
+        folders = [os.path.join(root, "Sources", module) for module in sorted(active)]
+        if root in custom or missing:
+            described, members, cause = describe_package(root, active, missing)
+            if not cause:
+                folders = sorted(set(described.values()))
+                for rel in candidates(folders, files):
+                    if rel in members and members[rel] not in active:
+                        files[rel] = members[rel]
+                active.update(described)
+            else:
+                if root in custom:
+                    folders = [root]
+                for module in missing:
+                    folder = os.path.join(root, "Sources", module)
+                    if os.path.isdir(folder):
+                        active.add(module)
+                        folders.append(folder)
+                        for rel in folder_sources(folder, set()):
+                            files.setdefault(rel, module)
+        if active:
+            layouts[root] = dict(modules=sorted(active), folders=folders, stamp=manifest_stamp(root),
+                                 seen=sorted(candidates(folders, files)), pending={})
     tmp = BASELINE + ".tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     for rel in files:
-        os.makedirs(os.path.dirname(os.path.join(tmp, "src", rel)), exist_ok=True)
-        shutil.copyfile(os.path.join(REPO, rel), os.path.join(tmp, "src", rel))
+        os.makedirs(os.path.dirname(baseline_source(tmp, rel)), exist_ok=True)
+        shutil.copyfile(os.path.join(REPO, rel), baseline_source(tmp, rel))
     json.dump(files, open(os.path.join(tmp, "modules.json"), "w"), indent=0, sort_keys=True)
+    if info or layouts:
+        info = info or {"project": "", "target": APP_MODULE}
+        info.pop("packages", None)
+        info["layouts"] = layouts
+        # Remember target entries Xcode excluded from this build so they never trigger a loop.
+        info["excluded"] = sorted(unlisted_sources(info, files))
+        info["extra"] = sorted(extra)
+        json.dump(info, open(os.path.join(tmp, "target.json"), "w"))
     shutil.rmtree(BASELINE, ignore_errors=True)
     shutil.rmtree(PATCHED, ignore_errors=True)
     os.replace(tmp, BASELINE)
@@ -324,17 +618,16 @@ def live_patches():
     return patched.live(PATCHED, None if applied is None else int(applied))
 
 
-def changed_files(live):
+def changed_files(live, modules):
     """Files that differ from the baseline, plus files a live patch covered."""
-    modules = json.load(open(os.path.join(BASELINE, "modules.json")))
     out = []
     for rel, module in sorted(modules.items()):
-        if patched.previous(PATCHED, live, rel):
+        if module == APP_MODULE and patched.previous(PATCHED, live, rel):
             out.append((rel, module))
             continue
         cur = os.path.join(REPO, rel)
         try:
-            same = open(cur, "rb").read() == open(os.path.join(BASELINE, "src", rel), "rb").read()
+            same = open(cur, "rb").read() == open(baseline_source(BASELINE, rel), "rb").read()
         except FileNotFoundError:
             same = False
         if not same:
@@ -374,12 +667,11 @@ def qualified(types):
 refused, notice_errors = [], []
 
 
-def thunk_sources():
+def thunk_sources(modules, changes, live):
     """Generate the patch's sources from the changes since the baseline; (sources, error)."""
     global patch_types, patch_digests, patch_tokens, patch_untyped, refused
     patch_types, patch_digests, refused = [], {}, []
     patch_tokens, patch_untyped = None, False
-    live = live_patches()
     per_file, per_file_redraw = {}, {}
     thunk = os.environ.get("LIVESWAP_THUNK")
     if not thunk:
@@ -387,7 +679,13 @@ def thunk_sources():
     shutil.rmtree(GEN, ignore_errors=True)
     os.makedirs(GEN)
     sources, errors, used = [], [], {}
-    for rel, module in changed_files(live):
+    info = app_inputs()
+    for rel, module in sorted(package_additions(info, modules, errors).items()):
+        refused.append({"file": rel, "reason": f"added in package {module}; rebuild the app"})
+    added = unlisted_sources(info, modules).difference(info.get("excluded", []))
+    for rel in sorted(added):
+        refused.append({"file": rel, "reason": "added since the baseline build; rebuild the app"})
+    for rel, module in changes:
         if not os.path.exists(os.path.join(REPO, rel)):
             refused.append({"file": rel, "reason": "deleted since the baseline build; rebuild the app"})
         elif module != APP_MODULE:
@@ -425,6 +723,17 @@ def thunk_sources():
                 refused.extend(refusal.from_thunk(r.stderr, rel))
             elif r.returncode != 1:
                 errors.append(r.stderr.strip() or f"{rel}: error: liveswap-thunk exited {r.returncode}")
+    if added and not errors and os.path.isfile(FLAGS):
+        # A patch can't resolve names from new files. Check the app with those files included
+        # so independent type errors still take precedence over a rebuild.
+        files = [os.path.join(REPO, f) for f, m in modules.items() if m == APP_MODULE]
+        files += [os.path.join(REPO, f) for f in sorted(added)] + info.get("extra", [])
+        argv = ["xcrun", "--sdk", SDK, "swiftc", "-typecheck", "-module-name", APP_MODULE,
+                *swift_flags(), *(f for f in files if os.path.isfile(f))]
+        check_outputs(argv)
+        result = subprocess.run(argv, capture_output=True, text=True)
+        if result.returncode:
+            errors.append(result.stderr.strip() or "swiftc failed to type-check the app")
     if errors or refused:
         # An ordinary error alongside a refusal is fixed first: refusal.notice prints nothing then.
         notice_errors.extend(errors)
@@ -437,14 +746,18 @@ def thunk_sources():
     return sources, (used, live), None
 
 
-def build(seq):
+def build(seq, modules, changes, live):
     name = f"live-{seq}.dylib"
     out = os.path.join(OUT, name)
     t0 = ms()
     used = None
-    sources, used, err = thunk_sources()
+    sources, used, err = thunk_sources(modules, changes, live)
     if not err:
         err = compile_patch(seq, out, sources)
+        if err and "cannot find" in err and "in scope" in err:
+            err += "\nIf the name is defined in a new file, add that file to the app target."
+            if os.path.isfile(os.path.join(REPO, "project.yml")):
+                err += " Regenerate the Xcode project from project.yml if needed."
     t1 = ms()
     if err:
         print(err, file=sys.stderr if ONCE else sys.stdout, flush=True)
@@ -479,7 +792,11 @@ def rebuild():
     zipped = os.path.join(BASE, f"install-{SDK}.zip")
     subprocess.run(["ditto", "-c", "-k", "--keepParent", app, zipped + ".tmp"], check=True, capture_output=True)
     os.replace(zipped + ".tmp", zipped)
-    return {"app": app, "install": zipped, "buildMs": t1 - t0, "zipMs": ms() - t1}
+    notice = {"app": app, "install": zipped, "buildMs": t1 - t0, "zipMs": ms() - t1}
+    for line in r.stdout.splitlines():
+        if line.startswith('{"discovery":'):
+            notice["discovery"] = json.loads(line)["discovery"]
+    return notice
 
 
 if "--baseline" in argv:
@@ -508,9 +825,12 @@ marker = os.path.join(BASE, f"launch-{SDK}")
 if launch and (open(marker).read() if os.path.exists(marker) else "") != launch:
     shutil.rmtree(PATCHED, ignore_errors=True)
     open(marker, "w").write(launch)
-srcs = [os.path.join(REPO, r) for r, _ in changed_files(live_patches())]
+modules = json.load(open(os.path.join(BASELINE, "modules.json")))
+live = live_patches()
+changes = changed_files(live, modules)
+srcs = [os.path.join(REPO, r) for r, _ in changes]
 saved = max((os.stat(f).st_mtime_ns for f in srcs if os.path.exists(f)), default=time.time_ns()) // 1_000_000
-built = build(seq)
+built = build(seq, modules, changes, live)
 if not built:
     line = refusal.notice(notice_errors, refused)
     if line:
